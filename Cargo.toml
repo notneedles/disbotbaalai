@@ -1,0 +1,28 @@
+[package]
+name = "botai"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Owner-controlled Discord AI administration bot"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+dotenvy = "0.15"
+poise = "0.7.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "signal", "time", "net", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

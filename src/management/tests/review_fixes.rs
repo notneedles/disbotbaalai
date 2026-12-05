@@ -1,0 +1,52 @@
+use super::*;
+
+#[tokio::test]
+async fn archived_thread_edits_unarchive_then_restore_the_requested_final_state() {
+    let api = api().await;
+    api.responses
+        .lock()
+        .await
+        .get_mut("GET /channels/80")
+        .unwrap()["thread_metadata"]["archived"] = json!(true);
+    let prepared = prepare_json(
+        &api,
+        json!({"action":"edit_thread","thread_id":"80","name":"Renamed","locked":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.operations.len(), 2);
+    assert_eq!(
+        prepared.operations[0].body.as_ref().unwrap()["archived"],
+        false
+    );
+    assert_eq!(
+        prepared.operations[0].body.as_ref().unwrap()["name"],
+        "Renamed"
+    );
+    assert_eq!(prepared.operations[1].body, Some(json!({"archived":true})));
+    prepared.validate(owner(), api.as_ref()).await.unwrap();
+    tools::execute_operations(&prepared, api.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(api.inner.writes.lock().await.len(), 2);
+    let open = prepare_json(
+        &api,
+        json!({"action":"edit_thread","thread_id":"80","name":"Open","archived":false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(open.operations.len(), 1);
+    let unchanged = prepare_json(
+        &api,
+        json!({"action":"edit_thread","thread_id":"80","archived":true}),
+    )
+    .await
+    .unwrap();
+    assert!(unchanged.operations.is_empty());
+    api.responses
+        .lock()
+        .await
+        .get_mut("GET /channels/80")
+        .unwrap()["thread_metadata"]["archived"] = json!(false);
+    assert!(prepared.validate(owner(), api.as_ref()).await.is_err());
+}

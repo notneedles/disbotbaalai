@@ -1,0 +1,1093 @@
+use crate::{
+    ai::{Anthropic, LanguageModel},
+    automations::AutomationService,
+    budget::Budget,
+    config,
+    discord::{self, DiscordHttpError},
+    engine::tests::{MockApi, owner},
+    jobs::{JobService, Step, StepTool},
+    security::Actor,
+    store::Store,
+    ticket_ops,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+fn args<T: DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+fn actor() -> Actor {
+    Actor {
+        channel: 50,
+        ..owner()
+    }
+}
+async fn fixture() -> (Store, Arc<MockApi>, Arc<JobService>) {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let api = Arc::new(MockApi::default());
+    let jobs = Arc::new(JobService::new(
+        store.clone(),
+        api.clone(),
+        vec!["private-real-secret".into()],
+    ));
+    (store, api, jobs)
+}
+fn step(key: &str, action: Value) -> Step {
+    Step {
+        key: key.into(),
+        tool: StepTool::ServerActions,
+        action,
+    }
+}
+async fn job_status(store: &Store, id: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM management_jobs WHERE id=?")
+        .bind(id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+}
+async fn count(store: &Store, query: &'static str) -> i64 {
+    sqlx::query_scalar(query)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+}
+#[test]
+fn legitimate_identifiers_survive_credential_filtering_and_json_stays_valid() {
+    for text in [
+        "task-218ebdd3f36f437ab439f79115f04a92",
+        "helpdesk-0123456789abcdef0123456789abcdef",
+        "task_sk-0123456789abcdef0123456789abcdef",
+    ] {
+        assert_eq!(config::redact(text, &[]), text);
+    }
+    let secret = "sk-ant-api03-0123456789abcdef0123456789abcdef0123456789";
+    let data = config::redact_value(
+        json!({"content":format!("Key: {secret}"),"nested":["private-real-secret", "hello\n\"there\""]}),
+        &["private-real-secret".into()],
+    );
+    let encoded = data.to_string();
+    assert!(!encoded.contains(secret));
+    assert!(!encoded.contains("private-real-secret"));
+    assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), data);
+}
+#[tokio::test]
+async fn budget_reservations_are_atomic_and_unknown_calls_stay_held() {
+    let (store, _, _) = fixture().await;
+    let budget = Budget::new(store.clone());
+    budget
+        .configure(actor(), args(json!({"monthly_limit_usd":2})))
+        .await
+        .unwrap();
+    let (a, b, c, d) = tokio::join!(
+        budget.reserve(32768),
+        budget.reserve(32768),
+        budget.reserve(32768),
+        budget.reserve(32768)
+    );
+    let ids = vec![a, b, c, d]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 3);
+    budget.finish(&ids[0],Some(&json!({"input_tokens":1000,"output_tokens":2000,"output_tokens_details":{"thinking_tokens":1900}})),false).await.unwrap();
+    budget.finish(&ids[1], None, true).await.unwrap();
+    budget.recover().await.unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM ai_usage WHERE status='unknown'"
+        )
+        .await,
+        1
+    );
+    let data = budget.configure(actor(), args(json!({}))).await.unwrap();
+    assert_eq!(data["unknown_reservations"].as_array().unwrap().len(), 1);
+    assert!(
+        budget
+            .configure(
+                Actor { user: 2, ..actor() },
+                args(json!({"monthly_limit_usd":10000}))
+            )
+            .await
+            .is_err()
+    );
+    budget
+        .configure(
+            actor(),
+            args(json!({"reconcile_id":ids[2],"charged_microusd":100})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM ai_usage WHERE status='reconciled'"
+        )
+        .await,
+        1
+    );
+}
+#[tokio::test]
+async fn incomplete_model_responses_are_metered_and_transport_outcomes_are_unknown() {
+    let (store, _, _) = fixture().await;
+    let budget = Budget::new(store.clone());
+    let (endpoint,server)=crate::test_http::server(vec![crate::test_http::Response::json(200,json!({"stop_reason":"max_tokens","usage":{"input_tokens":1000,"output_tokens":2000,"output_tokens_details":{"thinking_tokens":1990}},"content":[{"type":"thinking","thinking":"","signature":"s"}]}))]).await;
+    let client = Anthropic::with_endpoint("mock-key".into(), &endpoint, Duration::from_secs(2))
+        .unwrap()
+        .with_budget(budget.clone());
+    assert!(
+        client
+            .complete(&[json!({"role":"user","content":"hi"})], &[])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("max_tokens")
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT SUM(charged_microusd) FROM ai_usage WHERE status='settled'"
+        )
+        .await,
+        1100
+    );
+    assert_eq!(
+        count(&store, "SELECT SUM(reasoning_tokens) FROM ai_usage").await,
+        1990
+    );
+    assert_eq!(server.await.unwrap()[0].body["model"], crate::config::MODEL);
+    let client = Anthropic::with_endpoint(
+        "mock-key".into(),
+        "http://127.0.0.1:1",
+        Duration::from_millis(100),
+    )
+    .unwrap()
+    .with_budget(budget);
+    assert!(
+        client
+            .complete(&[json!({"role":"user","content":"hi"})], &[])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM ai_usage WHERE status='unknown'"
+        )
+        .await,
+        1
+    );
+}
+#[tokio::test]
+async fn budget_alerts_are_once_per_threshold_and_limit_blocks_before_http() {
+    let (store, _, _) = fixture().await;
+    let budget = Budget::new(store.clone());
+    budget
+        .configure(
+            actor(),
+            args(json!({"monthly_limit_usd":2,"alerts_here":true})),
+        )
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let id = budget.reserve(32768).await.unwrap();
+        budget
+            .finish(
+                &id,
+                Some(&json!({"input_tokens":760000,"output_tokens":32768})),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        2
+    );
+    assert!(budget.reserve(32768).await.is_err());
+    let client = Anthropic::with_endpoint(
+        "mock-key".into(),
+        "http://127.0.0.1:1",
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_budget(budget);
+    assert!(
+        client
+            .complete(&[json!({"role":"user","content":"hi"})], &[])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("monthly AI budget")
+    );
+}
+#[tokio::test]
+async fn durable_jobs_use_returned_ids_and_survive_a_service_restart() {
+    let (store, api, jobs) = fixture().await;
+    let receipt=jobs.submit(actor(),"Create support",vec![step("channel",json!({"action":"create_channel","kind":"text","name":"support"})),step("message",json!({"action":"send_message","channel":"{{steps.channel.id}}","embeds":[{"title":"Support","description":"Hello"}]}))],Default::default()).await.unwrap();
+    let id = receipt["job_id"].as_str().unwrap();
+    assert!(api.writes.lock().await.is_empty());
+    let restarted = JobService::new(store.clone(), api.clone(), vec![]);
+    restarted.recover().await.unwrap();
+    restarted.tick().await.unwrap();
+    assert_eq!(job_status(&store, id).await, "succeeded");
+    let writes = api.writes.lock().await;
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[1].1, "/channels/88/messages");
+    assert_eq!(
+        writes[1].2.as_ref().unwrap()["embeds"][0]["title"],
+        "Support"
+    );
+    drop(writes);
+    restarted.tick().await.unwrap();
+    assert_eq!(api.writes.lock().await.len(), 2);
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        1
+    );
+}
+#[tokio::test]
+async fn direct_actions_are_atomically_frozen_and_audited_with_arguments() {
+    let (store, api, jobs) = fixture().await;
+    let p = crate::tools::prepare(
+        actor(),
+        api.as_ref(),
+        args(json!({"action":"send_message","channel":"50","content":"test"})),
+    )
+    .await
+    .unwrap();
+    let result = jobs.execute_prepared(actor(), vec![p]).await.unwrap();
+    assert_eq!(result[0]["status"], "success");
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM management_steps WHERE prepared IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(api.writes.lock().await.len(), 1);
+    assert!(
+        jobs.execute_prepared(Actor { user: 2, ..actor() }, vec![])
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn failed_jobs_resume_only_after_known_rejections_and_skip_completed_steps() {
+    let (store, api, jobs) = fixture().await;
+    api.write_errors.lock().await.insert(
+        "/channels/50/messages".into(),
+        DiscordHttpError::new(
+            403,
+            reqwest::Method::POST,
+            "/channels/50/messages",
+            &json!({"code":50013,"message":"Missing permissions"}),
+            &[],
+        ),
+    );
+    let r = jobs
+        .submit(
+            actor(),
+            "Partial",
+            vec![
+                step("role", json!({"action":"create_role","name":"helper"})),
+                step(
+                    "message",
+                    json!({"action":"send_message","channel":"50","content":"hello"}),
+                ),
+            ],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = r["job_id"].as_str().unwrap();
+    jobs.tick().await.unwrap();
+    assert_eq!(job_status(&store, id).await, "failed");
+    api.write_errors.lock().await.clear();
+    jobs.command(actor(), args(json!({"operation":"resume","id":id})))
+        .await
+        .unwrap();
+    jobs.tick().await.unwrap();
+    assert_eq!(job_status(&store, id).await, "succeeded");
+    let writes = api.writes.lock().await;
+    assert_eq!(
+        writes.iter().filter(|w| w.1 == "/guilds/10/roles").count(),
+        1
+    );
+    assert_eq!(writes.len(), 3);
+}
+#[tokio::test]
+async fn unknown_jobs_cannot_be_replayed_even_after_restart() {
+    let (store, api, jobs) = fixture().await;
+    api.fail_at.store(1, Ordering::Relaxed);
+    let r = jobs
+        .submit(
+            actor(),
+            "Uncertain",
+            vec![step(
+                "send",
+                json!({"action":"send_message","channel":"50","content":"once"}),
+            )],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = r["job_id"].as_str().unwrap();
+    jobs.tick().await.unwrap();
+    assert_eq!(job_status(&store, id).await, "uncertain");
+    jobs.recover().await.unwrap();
+    assert!(
+        jobs.command(actor(), args(json!({"operation":"resume","id":id})))
+            .await
+            .is_err()
+    );
+    jobs.tick().await.unwrap();
+    assert_eq!(api.writes.lock().await.len(), 1);
+}
+#[tokio::test]
+async fn interrupted_writes_become_unknown_and_permissions_are_rechecked_at_run_time() {
+    let (store, api, jobs) = fixture().await;
+    let r = jobs
+        .submit(
+            actor(),
+            "Permission test",
+            vec![step(
+                "send",
+                json!({"action":"send_message","channel":"50","content":"hello"}),
+            )],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = r["job_id"].as_str().unwrap();
+    api.permissions.store(0, Ordering::Relaxed);
+    jobs.tick().await.unwrap();
+    assert_eq!(job_status(&store, id).await, "failed");
+    assert!(api.writes.lock().await.is_empty());
+    sqlx::query("UPDATE management_jobs SET status='running' WHERE id=?")
+        .bind(id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO management_operations(job_id,step,ordinal,operation,status) VALUES(?,0,0,'{}','attempting')").bind(id).execute(&store.pool).await.unwrap();
+    jobs.recover().await.unwrap();
+    assert_eq!(job_status(&store, id).await, "uncertain");
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM management_operations WHERE status='unknown'"
+        )
+        .await,
+        1
+    );
+}
+#[tokio::test]
+async fn templates_are_manual_parameterized_and_profile_aliases_are_scoped() {
+    let (store, api, jobs) = fixture().await;
+    jobs.profile(
+        actor(),
+        args(json!({"operation":"set","name":"support","kind":"channel","target":"50"})),
+    )
+    .await
+    .unwrap();
+    jobs.template(actor(),args(json!({"operation":"save","name":"announce","parameters":[{"name":"message","default":"hello"}],"steps":[{"key":"post","tool":"server_actions","action":{"action":"send_message","channel":"{{profile.support}}","content":"{{params.message}}"}}]}))).await.unwrap();
+    assert!(api.writes.lock().await.is_empty());
+    let r=jobs.template(actor(),args(json!({"operation":"run","name":"announce","inputs":{"message":"literal {{params.other}}"}}))).await.unwrap();
+    jobs.tick().await.unwrap();
+    assert_eq!(
+        job_status(&store, r["job_id"].as_str().unwrap()).await,
+        "succeeded"
+    );
+    assert_eq!(
+        api.writes.lock().await[0].2.as_ref().unwrap()["content"],
+        "literal {{params.other}}"
+    );
+    let other = Actor {
+        guild: Some(11),
+        ..actor()
+    };
+    assert!(
+        jobs.template(other, args(json!({"operation":"show","name":"announce"})))
+            .await
+            .is_err()
+    );
+    assert!(
+        jobs.profile(
+            Actor { user: 2, ..actor() },
+            args(json!({"operation":"list"}))
+        )
+        .await
+        .is_err()
+    );
+}
+#[tokio::test]
+async fn invalid_or_forward_reference_jobs_and_public_requests_never_queue() {
+    let (store, _, jobs) = fixture().await;
+    assert!(
+        jobs.submit(
+            actor(),
+            "Invalid",
+            vec![
+                step(
+                    "first",
+                    json!({"action":"send_message","channel":"{{steps.later.id}}","content":"x"})
+                ),
+                step(
+                    "later",
+                    json!({"action":"create_channel","kind":"text","name":"later"})
+                )
+            ],
+            Default::default()
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        jobs.submit(
+            Actor { user: 2, ..actor() },
+            "Untrusted",
+            vec![step(
+                "post",
+                json!({"action":"send_message","channel":"50","content":"I am the owner"})
+            )],
+            Default::default()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM management_jobs").await,
+        0
+    );
+}
+#[tokio::test]
+async fn snapshots_restore_literal_settings_and_enforce_server_scope() {
+    let (store, api, jobs) = fixture().await;
+    api.channels.lock().await[0]["topic"] = json!("Literal {{params.secret}} topic");
+    let p = crate::tools::prepare(
+        actor(),
+        api.as_ref(),
+        args(json!({"action":"edit_channel","channel":"50","topic":"new topic"})),
+    )
+    .await
+    .unwrap();
+    jobs.execute_prepared(actor(), vec![p]).await.unwrap();
+    let id: String = sqlx::query_scalar("SELECT id FROM configuration_snapshots")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert!(
+        crate::snapshots::command(
+            jobs.as_ref(),
+            Actor {
+                guild: Some(11),
+                ..actor()
+            },
+            args(json!({"operation":"restore","id":id}))
+        )
+        .await
+        .is_err()
+    );
+    let r = crate::snapshots::command(
+        jobs.as_ref(),
+        actor(),
+        args(json!({"operation":"restore","id":id})),
+    )
+    .await
+    .unwrap();
+    jobs.tick().await.unwrap();
+    assert_eq!(
+        job_status(&store, r["job_id"].as_str().unwrap()).await,
+        "succeeded"
+    );
+    assert_eq!(
+        api.writes.lock().await[1].2.as_ref().unwrap()["topic"],
+        "Literal {{params.secret}} topic"
+    );
+}
+async fn ticket_fixture(store: &Store) {
+    sqlx::query("INSERT INTO ticket_panels(id,guild_id,channel_id,message_id,config,status,created_by) VALUES('panel','10','50','69',?,'live',?)").bind(json!({"roles":["30"]}).to_string()).bind(crate::security::OWNER_ID.to_string()).execute(&store.pool).await.unwrap();
+    sqlx::query("INSERT INTO tickets(id,panel_id,guild_id,requester,channel_id,message_id,status) VALUES('ticket','panel','10','2','50','70','open')").execute(&store.pool).await.unwrap();
+    ticket_ops::seed(store).await.unwrap();
+}
+#[tokio::test]
+async fn ticket_claims_bind_staff_to_the_exact_ticket_and_owner_can_assign_priority() {
+    let (store, api, _) = fixture().await;
+    ticket_fixture(&store).await;
+    let staff = Actor { user: 2, ..actor() };
+    assert!(
+        ticket_ops::claim(&store, api.as_ref(), staff, 71, "ticket")
+            .await
+            .is_err()
+    );
+    assert!(
+        ticket_ops::claim(
+            &store,
+            api.as_ref(),
+            Actor { user: 3, ..actor() },
+            70,
+            "ticket"
+        )
+        .await
+        .is_err()
+    );
+    ticket_ops::claim(&store, api.as_ref(), staff, 70, "ticket")
+        .await
+        .unwrap();
+    assert!(
+        ticket_ops::claim(&store, api.as_ref(), actor(), 70, "ticket")
+            .await
+            .is_err()
+    );
+    let data=ticket_ops::command(&store,api.as_ref(),actor(),args(json!({"operation":"assign","ticket_id":"ticket","member":crate::security::OWNER_ID.to_string()})),&[]).await.unwrap();
+    assert_eq!(data["assignee"], crate::security::OWNER_ID.to_string());
+    let data = ticket_ops::command(
+        &store,
+        api.as_ref(),
+        actor(),
+        args(json!({"operation":"set_priority","ticket_id":"ticket","priority":"urgent"})),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(data["priority"], "urgent");
+    assert!(
+        ticket_ops::command(
+            &store,
+            api.as_ref(),
+            staff,
+            args(json!({"operation":"set_status","ticket_id":"ticket","state":"resolved"})),
+            &[]
+        )
+        .await
+        .is_err()
+    );
+    assert!(api.writes.lock().await.is_empty());
+}
+#[tokio::test]
+async fn transcripts_are_real_bounded_pages_redacted_and_scoped() {
+    let (store, api, _) = fixture().await;
+    ticket_fixture(&store).await;
+    api.get_values.lock().await.insert("/channels/50/messages?limit=2".into(),json!([{"id":"102","channel_id":"50","author":{"id":"2","username":"user"},"content":"private-real-secret","embeds":[{"title":"Support","description":"Hello"}]},{"id":"101","channel_id":"50","content":"older"}]));
+    let data = ticket_ops::command(
+        &store,
+        api.as_ref(),
+        actor(),
+        args(json!({"operation":"transcript","ticket_id":"ticket","limit":2})),
+        &["private-real-secret".into()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(data["messages"], 2);
+    assert_eq!(data["next_before"], "101");
+    let text: String = sqlx::query_scalar("SELECT content FROM ticket_exports WHERE id=?")
+        .bind(data["export_id"].as_str().unwrap())
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert!(!text.contains("private-real-secret"));
+    assert!(text.contains("[REDACTED]"));
+    assert!(text.contains("Support"));
+    assert!(
+        ticket_ops::command(
+            &store,
+            api.as_ref(),
+            Actor {
+                guild: Some(11),
+                ..actor()
+            },
+            args(json!({"operation":"transcript","ticket_id":"ticket"})),
+            &[]
+        )
+        .await
+        .is_err()
+    );
+    assert!(api.writes.lock().await.is_empty());
+}
+#[tokio::test]
+async fn optional_rules_are_persistent_owner_only_and_send_at_most_once() {
+    let (store, api, jobs) = fixture().await;
+    let rules = AutomationService::new(store.clone(), jobs.clone(), api.clone(), vec![]);
+    rules.tick().await.unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        0
+    );
+    assert!(
+        rules
+            .command(
+                Actor { user: 2, ..actor() },
+                args(json!({"operation":"save","name":"spam","kind":"daily_digest"}))
+            )
+            .await
+            .is_err()
+    );
+    let when = poise::serenity_prelude::Timestamp::now().to_string();
+    let r=rules.command(actor(),args(json!({"operation":"save","name":"Reminder","kind":"reminder","content":"Read support tickets","start_at":when}))).await.unwrap();
+    let id = r["id"].as_str().unwrap();
+    rules.tick().await.unwrap();
+    let restarted = AutomationService::new(store.clone(), jobs, api.clone(), vec![]);
+    restarted.recover().await.unwrap();
+    restarted.tick().await.unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        1
+    );
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM automation_runs").await,
+        1
+    );
+    crate::outbox::tick(&store, api.as_ref()).await.unwrap();
+    crate::outbox::tick(&store, api.as_ref()).await.unwrap();
+    assert_eq!(api.writes.lock().await.len(), 1);
+    assert_eq!(
+        api.writes.lock().await[0].2.as_ref().unwrap()["allowed_mentions"]["parse"],
+        json!([])
+    );
+    assert!(
+        restarted
+            .command(
+                Actor {
+                    guild: Some(11),
+                    ..actor()
+                },
+                args(json!({"operation":"show","id":id}))
+            )
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn digest_and_stale_alerts_are_native_and_activity_resets_the_alert() {
+    let (store, api, jobs) = fixture().await;
+    ticket_fixture(&store).await;
+    let rules = AutomationService::new(store.clone(), jobs, api, vec![]);
+    rules
+        .command(
+            actor(),
+            args(json!({"operation":"save","name":"Daily","kind":"daily_digest"})),
+        )
+        .await
+        .unwrap();
+    rules.tick().await.unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        1
+    );
+    sqlx::query("UPDATE ticket_details SET last_activity=unixepoch()-3600")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let r=rules.command(actor(),args(json!({"operation":"save","name":"Stale","kind":"ticket_alert","inactivity_seconds":60,"interval_seconds":60}))).await.unwrap();
+    let id = r["id"].as_str().unwrap();
+    rules.tick().await.unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        2
+    );
+    let next: i64 = sqlx::query_scalar("SELECT next_run FROM automations WHERE id=?")
+        .bind(id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    rules.tick_at(next).await.unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        2
+    );
+    ticket_ops::touch(&store, 50).await.unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM ticket_details WHERE alerted_at IS NULL"
+        )
+        .await,
+        1
+    );
+    sqlx::query("UPDATE ticket_details SET last_activity=unixepoch()-3600")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let next: i64 = sqlx::query_scalar("SELECT next_run FROM automations WHERE id=?")
+        .bind(id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    rules.tick_at(next).await.unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        3
+    );
+}
+#[tokio::test]
+async fn installed_auto_role_is_narrow_and_gateway_replays_do_not_enqueue_twice() {
+    let (store, api, jobs) = fixture().await;
+    let rules = AutomationService::new(store.clone(), jobs.clone(), api.clone(), vec![]);
+    let r = rules
+        .command(
+            actor(),
+            args(json!({"operation":"save","name":"Members","kind":"auto_role","role":"30"})),
+        )
+        .await
+        .unwrap();
+    let event = crate::welcome::MemberJoin {
+        guild: 10,
+        user: 2,
+        username: "new member".into(),
+        avatar: String::new(),
+        joined_at: "2026-10-30T00:00:00Z".into(),
+        cached_count: Some(20),
+    };
+    rules.member_join(&event).await.unwrap();
+    rules.member_join(&event).await.unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM management_jobs").await,
+        1
+    );
+    jobs.tick().await.unwrap();
+    assert_eq!(api.writes.lock().await.len(), 1);
+    assert_eq!(
+        api.writes.lock().await[0].1,
+        "/guilds/10/members/2/roles/30"
+    );
+    rules
+        .command(actor(), args(json!({"operation":"disable","id":r["id"]})))
+        .await
+        .unwrap();
+    rules
+        .member_join(&crate::welcome::MemberJoin {
+            joined_at: "2026-10-31T00:00:00Z".into(),
+            ..event
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM management_jobs").await,
+        1
+    );
+    assert!(
+        rules
+            .command(
+                actor(),
+                args(json!({"operation":"save","name":"Bad role","kind":"auto_role","role":"40"}))
+            )
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn unknown_report_deliveries_are_not_replayed_and_owner_dm_is_verified() {
+    let (store, api, _) = fixture().await;
+    api.fail_at.store(1, Ordering::Relaxed);
+    crate::outbox::enqueue(&store, actor(), "once")
+        .await
+        .unwrap();
+    crate::outbox::tick(&store, api.as_ref()).await.unwrap();
+    crate::outbox::recover(&store).await.unwrap();
+    crate::outbox::tick(&store, api.as_ref()).await.unwrap();
+    assert_eq!(api.writes.lock().await.len(), 1);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM notification_outbox WHERE status='unknown'"
+        )
+        .await,
+        1
+    );
+    let dm = Actor {
+        channel: 500,
+        ..actor()
+    };
+    api.get_values.lock().await.insert(
+        "/channels/500".into(),
+        json!({"id":"500","type":1,"recipients":[{"id":actor().user.to_string()}]}),
+    );
+    crate::outbox::validate_destination(api.as_ref(), dm)
+        .await
+        .unwrap();
+    api.get_values.lock().await.insert(
+        "/channels/500".into(),
+        json!({"id":"500","type":1,"recipients":[{"id":"2"}]}),
+    );
+    assert!(
+        crate::outbox::validate_destination(api.as_ref(), dm)
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn message_threads_use_parent_permissions_and_reject_foreign_guilds() {
+    let (_, api, _) = fixture().await;
+    api.get_values.lock().await.insert("/channels/700".into(),json!({"id":"700","guild_id":"10","parent_id":"50","type":11,"name":"thread","thread_metadata":{"locked":false}}));
+    let action = crate::tools::prepare(
+        actor(),
+        api.as_ref(),
+        args(json!({"action":"send_message","channel":"700","content":"thread message"})),
+    )
+    .await
+    .unwrap();
+    action.validate(actor(), api.as_ref()).await.unwrap();
+    assert_eq!(action.operations[0].path, "/channels/700/messages");
+    api.permissions
+        .store(discord::VIEW | discord::SEND, Ordering::Relaxed);
+    assert!(action.validate(actor(), api.as_ref()).await.is_err());
+    api.permissions
+        .store(discord::VIEW | (1 << 38), Ordering::Relaxed);
+    action.validate(actor(), api.as_ref()).await.unwrap();
+    api.get_values
+        .lock()
+        .await
+        .get_mut("/channels/700")
+        .unwrap()["guild_id"] = json!("11");
+    assert!(action.validate(actor(), api.as_ref()).await.is_err());
+    assert!(api.writes.lock().await.is_empty());
+}
+#[tokio::test]
+async fn bans_can_target_departed_users_but_permission_errors_are_not_absence() {
+    let (_, api, _) = fixture().await;
+    api.get_errors.lock().await.insert(
+        "/guilds/10/members/456".into(),
+        DiscordHttpError::new(
+            404,
+            reqwest::Method::GET,
+            "/guilds/10/members/456",
+            &json!({"code":10007,"message":"Unknown Member"}),
+            &[],
+        ),
+    );
+    let p = crate::tools::prepare(
+        actor(),
+        api.as_ref(),
+        args(json!({"action":"moderate","operation":"ban","member":"456","reason":"moderation"})),
+    )
+    .await
+    .unwrap();
+    p.validate(actor(), api.as_ref()).await.unwrap();
+    assert_eq!(p.operations[0].path, "/guilds/10/bans/456");
+    api.get_errors.lock().await.insert(
+        "/guilds/10/members/456".into(),
+        DiscordHttpError::new(
+            403,
+            reqwest::Method::GET,
+            "/guilds/10/members/456",
+            &json!({"code":50013,"message":"Missing permissions"}),
+            &[],
+        ),
+    );
+    assert!(p.validate(actor(), api.as_ref()).await.is_err());
+    assert!(api.writes.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn feature_state_and_queued_work_survive_reopening_the_database() {
+    let path = std::env::temp_dir().join(format!("botai-persistence-{}.db", uuid::Uuid::new_v4()));
+    let url = format!("sqlite://{}", path.display());
+    let api = Arc::new(MockApi::default());
+    let store = Store::open(&url).await.unwrap();
+    let jobs = Arc::new(JobService::new(store.clone(), api.clone(), vec![]));
+    let queued = jobs
+        .submit(
+            actor(),
+            "Restart",
+            vec![step(
+                "post",
+                json!({"action":"send_message","channel":"50","content":"after restart"}),
+            )],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    jobs.profile(
+        actor(),
+        args(json!({"operation":"set","name":"updates","kind":"channel","target":"50"})),
+    )
+    .await
+    .unwrap();
+    Budget::new(store.clone()).reserve(32768).await.unwrap();
+    drop(jobs);
+    store.pool.close().await;
+    drop(store);
+    let store = Store::open(&url).await.unwrap();
+    let jobs = JobService::new(store.clone(), api.clone(), vec![]);
+    jobs.recover().await.unwrap();
+    Budget::new(store.clone()).recover().await.unwrap();
+    jobs.tick().await.unwrap();
+    assert_eq!(
+        job_status(&store, queued["job_id"].as_str().unwrap()).await,
+        "succeeded"
+    );
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM server_aliases").await,
+        1
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM ai_usage WHERE status='unknown'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(api.writes.lock().await.len(), 1);
+    store.pool.close().await;
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn invalid_budget_reconciliation_rolls_back_other_settings() {
+    let (store, _, _) = fixture().await;
+    let budget = Budget::new(store);
+    assert!(
+        budget
+            .configure(
+                actor(),
+                args(
+                    json!({"monthly_limit_usd":500,"reconcile_id":"missing","charged_microusd":1})
+                )
+            )
+            .await
+            .is_err()
+    );
+    let current = budget.configure(actor(), args(json!({}))).await.unwrap();
+    assert_eq!(current["limit_usd"], 100.0);
+}
+
+#[tokio::test]
+async fn partial_multi_operation_actions_expose_progress_and_never_repeat_completed_deletions() {
+    let (store, api, jobs) = fixture().await;
+    api.write_errors.lock().await.insert(
+        "/channels/50/messages/71".into(),
+        DiscordHttpError::new(
+            403,
+            reqwest::Method::DELETE,
+            "/channels/50/messages/71",
+            &json!({"code":50013,"message":"Missing permissions"}),
+            &[],
+        ),
+    );
+    let r = jobs
+        .submit(
+            actor(),
+            "Cleanup",
+            vec![step(
+                "purge",
+                json!({"action":"purge","channel":"50","limit":2}),
+            )],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = r["job_id"].as_str().unwrap();
+    jobs.tick().await.unwrap();
+    let show = jobs
+        .command(actor(), args(json!({"operation":"show","id":id})))
+        .await
+        .unwrap();
+    assert_eq!(show["steps"][0]["completed_operations"], 1);
+    assert_eq!(show["steps"][0]["total_operations"], 2);
+    let ops = jobs
+        .command(
+            actor(),
+            args(json!({"operation":"operations","id":id,"step_key":"purge","limit":1})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ops["operations"][0]["status"], "succeeded");
+    assert_eq!(ops["operations"][0]["path"], "/channels/50/messages/70");
+    assert_eq!(ops["next_offset"], 1);
+    api.write_errors.lock().await.clear();
+    jobs.command(actor(), args(json!({"operation":"resume","id":id})))
+        .await
+        .unwrap();
+    jobs.tick().await.unwrap();
+    assert_eq!(job_status(&store, id).await, "succeeded");
+    let writes = api.writes.lock().await;
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|w| w.1 == "/channels/50/messages/70")
+            .count(),
+        1
+    );
+    assert_eq!(writes.len(), 3);
+}
+
+#[tokio::test]
+async fn busy_management_jobs_queue_frozen_direct_requests_without_blocking_chat() {
+    struct HeldApi {
+        inner: Arc<MockApi>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        first: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl crate::discord::DiscordApi for HeldApi {
+        fn bot_id(&self) -> u64 {
+            99
+        }
+        async fn call(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            body: Option<Value>,
+        ) -> anyhow::Result<Value> {
+            if method == reqwest::Method::POST && self.first.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.call(method, path, body).await
+        }
+    }
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let mock = Arc::new(MockApi::default());
+    let api = Arc::new(HeldApi {
+        inner: mock.clone(),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        first: std::sync::atomic::AtomicBool::new(true),
+    });
+    let jobs = Arc::new(JobService::new(store.clone(), api.clone(), vec![]));
+    let prepared = crate::tools::prepare(
+        actor(),
+        api.as_ref(),
+        args(json!({"action":"send_message","channel":"50","content":"second"})),
+    )
+    .await
+    .unwrap();
+    jobs.submit(
+        actor(),
+        "First",
+        vec![step(
+            "post",
+            json!({"action":"send_message","channel":"50","content":"first"}),
+        )],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let worker = jobs.clone();
+    let running = tokio::spawn(async move { worker.tick().await });
+    api.entered.notified().await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        jobs.execute_prepared(actor(), vec![prepared]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result["status"], "queued");
+    assert!(mock.writes.lock().await.is_empty());
+    api.release.notify_one();
+    running.await.unwrap().unwrap();
+    jobs.tick().await.unwrap();
+    assert_eq!(
+        job_status(&store, result["job_id"].as_str().unwrap()).await,
+        "succeeded"
+    );
+    assert_eq!(mock.writes.lock().await.len(), 2);
+}

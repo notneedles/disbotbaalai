@@ -1,0 +1,15 @@
+.git
+.agents
+.aws
+.codex
+.env
+.env.*
+target
+data
+**/*.log
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.sqlite*
+**/__pycache__
+**/*.pyc

@@ -1,0 +1,86 @@
+name: botai
+
+services:
+  botai:
+    image: botai:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    depends_on:
+      updater:
+        condition: service_healthy
+    init: true
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: sqlite:///app/data/botai.db
+      RUST_LOG: ${RUST_LOG:-botai=info}
+      BOTAI_UPDATER_URL: http://updater:8787
+      BOTAI_UPDATER_TOKEN: ${BOTAI_UPDATER_TOKEN:?Set BOTAI_UPDATER_TOKEN in .env}
+      BOTAI_READY_FILE: /tmp/botai-ready
+    volumes:
+      - botai-data:/app/data
+      - botai-updates:/app/updates:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python3", "-c", "from pathlib import Path; assert Path('/tmp/botai-ready').is_file()"]
+      interval: 10s
+      timeout: 3s
+      retries: 9
+      start_period: 30s
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  updater:
+    image: botai-updater:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: updater
+    init: true
+    restart: unless-stopped
+    environment:
+      BOTAI_UPDATER_TOKEN: ${BOTAI_UPDATER_TOKEN:?Set BOTAI_UPDATER_TOKEN in .env}
+    volumes:
+      - botai-updater-state:/state
+      - botai-updates:/updates
+      - botai-build-cache:/build/target
+      - botai-cargo-cache:/usr/local/cargo
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  botai-data:
+  botai-updates:
+  botai-updater-state:
+  botai-build-cache:
+  botai-cargo-cache:

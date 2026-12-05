@@ -1,0 +1,95 @@
+use botai::{
+    ai::Anthropic,
+    commands::{self, Data},
+    config::Config,
+    discord::DiscordRest,
+    engine::Engine,
+    security::OWNER_IDS,
+    store::Store,
+    update_repair::UpdateRepair,
+    updater::UpdaterClient,
+};
+use poise::serenity_prelude as serenity;
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = Config::from_env()?;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "botai=info".into()),
+        )
+        .init();
+    let store = Store::open(&config.database_url).await?;
+    let rest = Arc::new(DiscordRest::new(config.discord_token.clone())?);
+    let mut secrets = vec![config.discord_token.clone(), config.anthropic_key.clone()];
+    if let Ok(token) = std::env::var("BOTAI_UPDATER_TOKEN") {
+        secrets.push(token);
+    }
+    let budget = botai::budget::Budget::new(store.clone());
+    budget.recover().await?;
+    let model = Arc::new(Anthropic::new(config.anthropic_key.clone())?.with_budget(budget));
+    let mut engine = Engine::new(store, rest.clone(), model.clone(), secrets.clone());
+    if let Some(updater) = UpdaterClient::from_env()? {
+        let updater = Arc::new(updater);
+        tokio::spawn(UpdateRepair::new(model, updater.clone(), secrets).run());
+        engine.set_updater(updater);
+    }
+    let engine = Arc::new(engine);
+    let framework = poise::Framework::builder()
+        .options(poise::FrameworkOptions {
+            commands: commands::all(),
+            owners: OWNER_IDS.into_iter().map(serenity::UserId::new).collect(),
+            initialize_owners: false,
+            on_error: |error| Box::pin(commands::on_error(error)),
+            event_handler: |framework, event| Box::pin(commands::event_handler(framework, event)),
+            ..Default::default()
+        })
+        .setup(move |ctx, ready, framework| {
+            Box::pin(async move {
+                rest.set_bot_id(ready.user.id.get());
+                engine.attach_gateway_cache(ctx.cache.clone());
+                if let Some(guild) = config.test_guild {
+                    let commands =
+                        poise::builtins::create_application_commands(&framework.options().commands);
+                    serenity::GuildId::new(guild)
+                        .set_commands(&ctx.http, commands)
+                        .await?;
+                } else {
+                    poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                    for guild in &ready.guilds {
+                        guild.id.set_commands(&ctx.http, Vec::new()).await?;
+                    }
+                }
+                if let Err(error)=botai::welcome::write_count_snapshot(&ctx.cache) {
+                    tracing::warn!(error=%engine.clean(&error.to_string()),"Initial member-count snapshot failed");
+                }
+                engine.start_background().await?;
+                if let Ok(path) = std::env::var("BOTAI_READY_FILE") {
+                    std::fs::write(path, b"ready")?;
+                }
+                tracing::info!(
+                    bot_id = ready.user.id.get(),
+                    version = env!("CARGO_PKG_VERSION"),
+                    "botai connected; owner access is fixed"
+                );
+                Ok(Data { engine })
+            })
+        })
+        .build();
+    let intents = serenity::GatewayIntents::GUILDS
+        | serenity::GatewayIntents::GUILD_MESSAGES
+        | serenity::GatewayIntents::DIRECT_MESSAGES
+        | serenity::GatewayIntents::MESSAGE_CONTENT
+        | serenity::GatewayIntents::GUILD_MEMBERS;
+    let mut client = serenity::ClientBuilder::new(config.discord_token, intents)
+        .framework(framework)
+        .await?;
+    let manager = client.shard_manager.clone();
+    tokio::select! {
+        result=client.start()=>{result.map_err(|_|anyhow::anyhow!("Discord gateway stopped. Check the token, privileged intents, and network connectivity."))?;}
+        _=tokio::signal::ctrl_c()=>{tracing::info!("Shutting down");manager.shutdown_all().await;}
+    }
+    Ok(())
+}

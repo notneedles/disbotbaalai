@@ -1,0 +1,12 @@
+/target/
+/data/
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+__pycache__/
+*.pyc
