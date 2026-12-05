@@ -32,9 +32,9 @@ impl Budget {
         Ok(())
     }
     pub async fn reserve(&self, max_output: u64) -> Result<String> {
-        // Reserve the full 1M-token context at the published long-prompt rates
-        // instead of guessing token counts from characters or signed thinking.
-        let reserved = cost(1_000_000, 0, max_output)?;
+        // Reserve the most a request can cost, a full 1M-token context written to
+        // the cache, instead of guessing token counts from characters.
+        let reserved = cost(0, 0, 1_000_000, max_output)?;
         let mut tx = self.store.pool.begin().await?;
         let month: String = sqlx::query_scalar("SELECT strftime('%Y-%m','now')")
             .fetch_one(&mut *tx)
@@ -66,16 +66,15 @@ impl Budget {
         if let Some(usage) = usage.filter(|u| {
             u["input_tokens"].as_u64().is_some() && u["output_tokens"].as_u64().is_some()
         }) {
+            let uncached = usage["input_tokens"].as_u64().unwrap();
             let cache_read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
             let cache_write = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-            // The prompt is every input token, cached or not.
-            let input = usage["input_tokens"]
-                .as_u64()
-                .unwrap()
-                .saturating_add(cache_read);
             let output = usage["output_tokens"].as_u64().unwrap();
-            let charged = cost(input, cache_write, output)?;
-            let input = input.saturating_add(cache_write);
+            let charged = cost(uncached, cache_read, cache_write, output)?;
+            // Recorded input is the whole prompt, cached or not.
+            let input = uncached
+                .saturating_add(cache_read)
+                .saturating_add(cache_write);
             sqlx::query("UPDATE ai_usage SET status='settled',charged_microusd=?,input_tokens=?,output_tokens=?,cached_tokens=?,reasoning_tokens=? WHERE id=? AND status='reserved'")
                 .bind(charged).bind(i64::try_from(input)?).bind(i64::try_from(output)?).bind(usage["cache_read_input_tokens"].as_i64()).bind(usage["output_tokens_details"]["thinking_tokens"].as_i64()).bind(id).execute(&mut *tx).await?;
         } else {
@@ -116,7 +115,7 @@ impl Budget {
                 .execute(&mut *tx)
                 .await?;
                 if row.rows_affected() == 1 {
-                    sqlx::query("INSERT INTO notification_outbox(id,actor,content) VALUES(?,?,?)").bind(uuid::Uuid::new_v4().simple().to_string()).bind(serde_json::to_string(&actor)?).bind(format!("AI budget alert: {threshold}% of the bot's conservative monthly limit reached ({month}). Ask me for AI budget usage. Uncertain requests remain reserved.")).execute(&mut *tx).await?;
+                    crate::outbox::enqueue(&mut *tx, actor, &format!("AI budget alert: {threshold}% of the bot's monthly limit reached ({month}). Ask me for AI budget usage. Uncertain requests remain reserved.")).await?;
                 }
             }
         }
@@ -178,24 +177,26 @@ impl Budget {
         tx.commit().await?;
         self.alerts().await?;
         Ok(
-            json!({"month_utc":month,"limit_usd":limit as f64/1_000_000.,"totals":totals,"unknown_reservations":unknown,"model":crate::config::MODEL,"effort":crate::config::EFFORT,"accounting":"Conservative upper-bound estimates at published standard rates, using the higher rate card for prompts over 100,000 tokens; cache discounts ignored. This ledger starts with this release and is not your account-wide invoice. A full-context reservation precedes every request; cancelled or uncertain requests stay reserved until the owner reconciles provider usage."}),
+            json!({"month_utc":month,"limit_usd":limit as f64/1_000_000.,"totals":totals,"unknown_reservations":unknown,"model":crate::config::MODEL,"effort":crate::config::EFFORT,"accounting":"Estimates at published standard rates, including prompt-cache reads and writes; prompts over 100,000 tokens use the higher rate card. This ledger starts with this release and is not your account-wide invoice. A full-context reservation precedes every request; cancelled or uncertain requests stay reserved until the owner reconciles provider usage."}),
         )
     }
 }
-// Micro-dollars at the published per-million rates: $0.10 input / $0.50 output
-// for prompts up to 100,000 tokens, $0.50 / $2.50 beyond. Cache reads are billed
-// as plain input and cache writes at the one-hour rate, so this never undercounts.
-fn cost(input: u64, cache_write: u64, output: u64) -> Result<i64> {
-    let long_prompt = input.saturating_add(cache_write) > 100_000;
-    let (input_rate, output_rate) = if long_prompt {
-        (500_000, 2_500_000)
+// Micro-dollars at the published per-million rates for uncached input, cache
+// reads, five-minute cache writes and output. A prompt over 100,000 tokens,
+// counting cached tokens, is billed entirely on the higher rate card.
+fn cost(input: u64, cache_read: u64, cache_write: u64, output: u64) -> Result<i64> {
+    let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
+    let rates: [u64; 4] = if prompt > 100_000 {
+        [500_000, 50_000, 625_000, 2_500_000]
     } else {
-        (100_000, 500_000)
+        [100_000, 10_000, 125_000, 500_000]
     };
-    let amount = input
-        .checked_mul(input_rate)
-        .and_then(|v| v.checked_add(cache_write.checked_mul(input_rate * 2)?))
-        .and_then(|v| v.checked_add(output.checked_mul(output_rate)?))
+    let amount = [input, cache_read, cache_write, output]
+        .into_iter()
+        .zip(rates)
+        .try_fold(0u64, |total, (tokens, rate)| {
+            total.checked_add(tokens.checked_mul(rate)?)
+        })
         .ok_or_else(|| anyhow::anyhow!("Token cost overflow"))?;
     Ok(i64::try_from(amount.div_ceil(1_000_000))?)
 }
@@ -205,11 +206,12 @@ mod tests {
     use super::cost;
     #[test]
     fn rate_card_follows_the_whole_prompt_length() {
-        assert_eq!(cost(1000, 0, 2000).unwrap(), 1100);
-        assert_eq!(cost(100_000, 0, 0).unwrap(), 10_000);
-        assert_eq!(cost(100_001, 0, 0).unwrap(), 50_001);
-        assert_eq!(cost(90_000, 20_000, 1000).unwrap(), 45_000 + 20_000 + 2500);
-        assert_eq!(cost(1_000_000, 0, 32768).unwrap(), 581_920);
-        assert!(cost(u64::MAX, 0, 0).is_err());
+        assert_eq!(cost(1000, 0, 0, 2000).unwrap(), 1100);
+        assert_eq!(cost(500, 30_000, 2000, 400).unwrap(), 50 + 300 + 250 + 200);
+        assert_eq!(cost(100_000, 0, 0, 0).unwrap(), 10_000);
+        assert_eq!(cost(100_001, 0, 0, 0).unwrap(), 50_001);
+        assert_eq!(cost(0, 90_000, 20_000, 1000).unwrap(), 4500 + 12_500 + 2500);
+        assert_eq!(cost(0, 0, 1_000_000, 32768).unwrap(), 706_920);
+        assert!(cost(u64::MAX, 0, 0, 0).is_err());
     }
 }

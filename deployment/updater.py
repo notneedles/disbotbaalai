@@ -19,8 +19,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
-OWNER = "259970753938587648"
-OWNERS = frozenset({OWNER})
+# Discord user IDs allowed to submit code updates. Nobody is allowed when unset.
+OWNERS = frozenset(part.strip() for part in os.environ.get("OWNER_IDS", "").split(",") if part.strip())
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 TERMINAL = {"succeeded", "failed", "rolled_back"}
 MAX_REPAIRS = 2
@@ -777,6 +777,8 @@ if __name__ == "__main__":
     parser.add_argument("mode",choices=["worker","supervise"])
     args = parser.parse_args()
     if args.mode == "worker":
+        if not OWNERS or not all(owner.isdigit() for owner in OWNERS):
+            raise SystemExit("Set OWNER_IDS to one or more Discord user IDs separated by commas")
         serve(Worker("/state","/updates","/build","/opt/policy_checks.rs",os.environ["BOTAI_UPDATER_TOKEN"]))
     else:
         supervise("/app/updates","/opt/source")

@@ -24,7 +24,7 @@ mod tests {
 
     #[test]
     fn gateway_and_slash_payloads_only_allow_the_authenticated_requester() {
-        for user in crate::security::OWNER_IDS.into_iter().chain([2]) {
+        for user in crate::security::owner_ids().iter().copied().chain([2]) {
             let text = format!("<@{user}> <@123> <@&456> @everyone @here");
             let gateway = serenity::CreateMessage::new()
                 .content(&text)

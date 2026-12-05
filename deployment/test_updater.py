@@ -7,7 +7,9 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
-from updater import Worker, OWNER, allowed, apply_edits, launch_candidate, protected_manifest, atomic_json, notification, compiler_feedback
+OWNER = "100000000000000001"
+os.environ["OWNER_IDS"] = OWNER
+from updater import Worker, allowed, apply_edits, launch_candidate, protected_manifest, atomic_json, notification, compiler_feedback
 
 
 class ImmediateThread:

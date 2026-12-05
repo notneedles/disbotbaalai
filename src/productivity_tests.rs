@@ -83,10 +83,10 @@ async fn budget_reservations_are_atomic_and_unknown_calls_stay_held() {
         .await
         .unwrap();
     let (a, b, c, d) = tokio::join!(
-        budget.reserve(32768),
-        budget.reserve(32768),
-        budget.reserve(32768),
-        budget.reserve(32768)
+        budget.reserve(16000),
+        budget.reserve(16000),
+        budget.reserve(16000),
+        budget.reserve(16000)
     );
     let ids = vec![a, b, c, d]
         .into_iter()
@@ -183,13 +183,51 @@ async fn incomplete_model_responses_are_metered_and_transport_outcomes_are_unkno
     );
 }
 #[tokio::test]
+#[ignore = "Uses the configured Anthropic key; no Discord connection or mutations."]
+async fn live_model_rereads_the_cached_prompt_on_a_repeated_request() {
+    dotenvy::dotenv().ok();
+    let (store, _, _) = fixture().await;
+    let client = Anthropic::new(std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY"))
+        .unwrap()
+        .with_budget(Budget::new(store.clone()));
+    // A fixed prompt well above the model's minimum cacheable length.
+    let rules = (0..400)
+        .map(|n| format!("Rule {n}: answer briefly and politely."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let messages = [
+        json!({"role":"system","content":rules}),
+        json!({"role":"user","content":"Reply with OK."}),
+    ];
+    let tools = [
+        json!({"type":"function","function":{"name":"noop","description":"Never call this.","parameters":{"type":"object","properties":{}}}}),
+    ];
+    for _ in 0..2 {
+        client.complete(&messages, &tools).await.unwrap();
+    }
+    let cached = count(
+        &store,
+        "SELECT COALESCE(SUM(cached_tokens),0) FROM ai_usage",
+    )
+    .await;
+    assert!(
+        cached > 0,
+        "the second request should read the cached prompt"
+    );
+    println!(
+        "cached tokens read: {cached}; prompt tokens: {}; charged micro-dollars: {}",
+        count(&store, "SELECT SUM(input_tokens) FROM ai_usage").await,
+        count(&store, "SELECT SUM(charged_microusd) FROM ai_usage").await
+    );
+}
+#[tokio::test]
 async fn budget_alerts_are_once_per_threshold_and_limit_blocks_before_http() {
     let (store, _, _) = fixture().await;
     let budget = Budget::new(store.clone());
     budget
         .configure(
             actor(),
-            args(json!({"monthly_limit_usd":2,"alerts_here":true})),
+            args(json!({"monthly_limit_usd":3,"alerts_here":true})),
         )
         .await
         .unwrap();
@@ -198,7 +236,7 @@ async fn budget_alerts_are_once_per_threshold_and_limit_blocks_before_http() {
         budget
             .finish(
                 &id,
-                Some(&json!({"input_tokens":760000,"output_tokens":32768})),
+                Some(&json!({"input_tokens":900000,"output_tokens":100000})),
                 false,
             )
             .await
@@ -784,7 +822,7 @@ async fn installed_auto_role_is_narrow_and_gateway_replays_do_not_enqueue_twice(
 async fn unknown_report_deliveries_are_not_replayed_and_owner_dm_is_verified() {
     let (store, api, _) = fixture().await;
     api.fail_at.store(1, Ordering::Relaxed);
-    crate::outbox::enqueue(&store, actor(), "once")
+    crate::outbox::enqueue(&store.pool, actor(), "once")
         .await
         .unwrap();
     crate::outbox::tick(&store, api.as_ref()).await.unwrap();

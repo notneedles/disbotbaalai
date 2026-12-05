@@ -4,7 +4,7 @@ use botai::{
     config::Config,
     discord::DiscordRest,
     engine::Engine,
-    security::OWNER_IDS,
+    security::{owner_ids, set_owners},
     store::Store,
     update_repair::UpdateRepair,
     updater::UpdaterClient,
@@ -15,6 +15,7 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = Config::from_env()?;
+    set_owners(&config.owners)?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -40,7 +41,10 @@ async fn main() -> anyhow::Result<()> {
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
             commands: commands::all(),
-            owners: OWNER_IDS.into_iter().map(serenity::UserId::new).collect(),
+            owners: owner_ids()
+                .iter()
+                .map(|id| serenity::UserId::new(*id))
+                .collect(),
             initialize_owners: false,
             on_error: |error| Box::pin(commands::on_error(error)),
             event_handler: |framework, event| Box::pin(commands::event_handler(framework, event)),

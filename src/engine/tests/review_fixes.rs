@@ -182,7 +182,7 @@ async fn reset_and_server_selection_remove_recent_failure_diagnostics() {
 async fn discord_snowflake_status_question_reaches_chat_instead_of_the_updater() {
     for text in [
         "What is the status of ticket 1565127834693804104?",
-        "Where is member <@259970753938587648>?",
+        "Where is member <@100000000000000001>?",
         "statut du salon <#1550964276016185466>",
     ] {
         assert!(crate::update_status::request(text).is_none(), "{text}");
@@ -389,7 +389,7 @@ async fn live_model_defaults_to_modern_components_v2_cards() {
 }
 #[tokio::test]
 async fn owner_requested_pings_allow_only_the_real_requester() {
-    for user in crate::security::OWNER_IDS {
+    for user in crate::security::owner_ids().iter().copied() {
         for mention in [format!("<@{user}>"), format!("<@!{user}>")] {
             let content = format!("{mention} Done. <@2> <@&30> @everyone @here");
             let (engine, api, _) = setup(vec![actions(vec![json!({

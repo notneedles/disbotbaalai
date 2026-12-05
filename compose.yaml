@@ -54,6 +54,7 @@ services:
     restart: unless-stopped
     environment:
       BOTAI_UPDATER_TOKEN: ${BOTAI_UPDATER_TOKEN:?Set BOTAI_UPDATER_TOKEN in .env}
+      OWNER_IDS: ${OWNER_IDS:?Set OWNER_IDS in .env}
     volumes:
       - botai-updater-state:/state
       - botai-updates:/updates

@@ -3,7 +3,7 @@ use crate::{
     ai::LanguageModel,
     config::redact,
     documentation::{self, ReadDocumentation},
-    security::{Actor, OWNER_ID, is_owner_id},
+    security::{Actor, is_owner_id, owner_ids},
     tools,
     updater::{CodeEdit, ReadCode, ReadRustReference, UpdaterClient},
 };
@@ -106,10 +106,12 @@ impl UpdateRepair {
         }
     }
     async fn tick(&self) -> Result<()> {
-        // This fixed identity is only used for jobs already submitted by the
+        // This configured identity is only used for jobs already submitted by an
         // authenticated owner. Model text can never supply either identity.
         let owner = Actor {
-            user: OWNER_ID,
+            user: *owner_ids()
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("No owner is configured."))?,
             channel: 0,
             guild: None,
         };

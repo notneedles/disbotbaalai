@@ -63,7 +63,11 @@ impl LanguageModel for Anthropic {
         } else {
             32768
         };
-        let (system, messages) = request_messages(messages)?;
+        let (mut system, messages) = request_messages(messages)?;
+        if let Some(first) = system.first_mut() {
+            // Every caller's first system message is its fixed prompt: cache it with the tools.
+            first["cache_control"] = json!({"type":"ephemeral"});
+        }
         // Adaptive thinking is this model's only thinking mode; effort sets its depth.
         let mut body = json!({"model":MODEL,"max_tokens":max_tokens,"messages":messages,"thinking":{"type":"adaptive"},"output_config":{"effort":EFFORT}});
         if !system.is_empty() {
@@ -72,6 +76,8 @@ impl LanguageModel for Anthropic {
         if !tools.is_empty() {
             body["tools"] = json!(request_tools(tools)?);
             body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
+            // Later rounds of a tool loop reread the growing conversation from the cache.
+            body["cache_control"] = json!({"type":"ephemeral"});
         }
         let reservation = if let Some(budget) = &self.budget {
             Some(budget.reserve(max_tokens).await?)
@@ -400,7 +406,11 @@ pub(crate) mod tests {
         assert_eq!(request["output_config"]["effort"], "medium");
         assert_eq!(request["thinking"], json!({"type":"adaptive"}));
         assert_eq!(request["max_tokens"], 49152);
-        assert_eq!(request["system"], json!([{"type":"text","text":"Rules"}]));
+        assert_eq!(
+            request["system"],
+            json!([{"type":"text","text":"Rules","cache_control":{"type":"ephemeral"}}])
+        );
+        assert_eq!(request["cache_control"], json!({"type":"ephemeral"}));
         assert_eq!(
             request["tool_choice"],
             json!({"type":"auto","disable_parallel_tool_use":true})
@@ -448,6 +458,7 @@ pub(crate) mod tests {
         assert!(request.get("tools").is_none());
         assert!(request.get("tool_choice").is_none());
         assert!(request.get("system").is_none());
+        assert!(request.get("cache_control").is_none());
     }
 
     #[test]

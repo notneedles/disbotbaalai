@@ -860,17 +860,23 @@ fn validate_steps(steps: &[Step]) -> Result<()> {
     for step in steps {
         valid_key(&step.key)?;
         ensure!(keys.insert(&step.key), "Duplicate step key");
-        match step.tool {
+        let action = step.action.clone();
+        let parsed = match step.tool {
             StepTool::MessagePanel => {
-                serde_json::from_value::<crate::panels::PanelArgs>(step.action.clone())?;
+                serde_json::from_value::<crate::panels::PanelArgs>(action).map(drop)
             }
-            StepTool::ServerActions => {
-                serde_json::from_value::<tools::Action>(step.action.clone())?;
-            }
+            StepTool::ServerActions => serde_json::from_value::<tools::Action>(action).map(drop),
             StepTool::ManageServer => {
-                serde_json::from_value::<crate::management::Action>(step.action.clone())?;
+                serde_json::from_value::<crate::management::Action>(action).map(drop)
             }
-        }
+        };
+        // Nothing is queued yet, so the model may correct the step and resubmit.
+        parsed.map_err(|error| {
+            crate::engine::ToolArgumentError(format!(
+                "Step '{}' has an invalid action: {error}. A server_actions or manage_server step takes one action object that includes its \"action\" name, exactly as in a direct call. A message_panel step takes {{\"channel\":...,\"panel\":{{...}}}}.",
+                step.key
+            ))
+        })?;
     }
     Ok(())
 }

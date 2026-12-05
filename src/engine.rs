@@ -654,10 +654,10 @@ impl Engine {
         }
         let user = json!({"role":"user","content":self.clean(text)});
         messages.push(user.clone());
-        let definitions = if actor.is_owner() {
+        let definitions: &[Value] = if actor.is_owner() {
             owner_tools(self.updater.is_some())
         } else {
-            Vec::new()
+            &[]
         };
         let mut mutations = 0usize;
         let mut reply = Reply::default();
@@ -672,7 +672,7 @@ impl Engine {
         let status_only = !update_status::execution_requested(text);
         let mut background_progress = None;
         for _ in 0..8 {
-            let message = match self.model.complete(&messages, &definitions).await {
+            let message = match self.model.complete(&messages, definitions).await {
                 Ok(message) => message,
                 Err(error) if !last_results.is_empty() => {
                     reply.text = self.clean(&format!(
@@ -1009,7 +1009,7 @@ impl Engine {
                     let base=world.base_permissions()?;
                     Some(json!({"guild_id":guild.to_string(),"administrator":base & crate::discord::ADMIN !=0,"base_permissions":base.to_string(),"channels":world.channels.len(),"highest_bot_role_position":world.highest(&world.me)}))
                 } else {None};
-                json!({"discord_authenticated":true,"bot_user_id":self.api.bot_id().to_string(),"server":server,"provider":"Anthropic","configured_model":crate::config::MODEL,"effort":crate::config::EFFORT,"api":"messages","version":env!("CARGO_PKG_VERSION"),"code_updates_configured":self.updater.is_some(),"slash_commands":["chat","help","reset","review"],"administration_owner_id":crate::security::OWNER_ID.to_string(),"administration_owner_ids":crate::security::OWNER_IDS.map(|id|id.to_string()),"available_tools":owner_tools(self.updater.is_some()).iter().map(|tool|tool["function"]["name"].clone()).collect::<Vec<_>>(),"notice":"Discord authentication and selected-server access were checked live. This tool does not make a second AI call or bypass Discord permissions."})
+                json!({"discord_authenticated":true,"bot_user_id":self.api.bot_id().to_string(),"server":server,"provider":"Anthropic","configured_model":crate::config::MODEL,"effort":crate::config::EFFORT,"api":"messages","version":env!("CARGO_PKG_VERSION"),"code_updates_configured":self.updater.is_some(),"slash_commands":["chat","help","reset","review"],"administration_owner_ids":crate::security::owner_ids().iter().map(u64::to_string).collect::<Vec<_>>(),"available_tools":owner_tools(self.updater.is_some()).iter().map(|tool|tool["function"]["name"].clone()).collect::<Vec<_>>(),"notice":"Discord authentication and selected-server access were checked live. This tool does not make a second AI call or bypass Discord permissions."})
             }
             "list_servers" => {
                 let _: Empty = parse_tool_args(args)?;
@@ -1142,7 +1142,7 @@ impl Engine {
 }
 
 #[derive(Debug)]
-struct ToolArgumentError(String);
+pub(crate) struct ToolArgumentError(pub(crate) String);
 #[derive(Debug)]
 struct ToolPreflight;
 impl std::fmt::Display for ToolPreflight {
@@ -1199,7 +1199,13 @@ fn required<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str> {
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("Specify {name}."))
 }
-fn owner_tools(code_updates: bool) -> Vec<Value> {
+/// The definitions never change at runtime, so their schemas are generated once.
+fn owner_tools(code_updates: bool) -> &'static [Value] {
+    static TOOLS: [std::sync::OnceLock<Vec<Value>>; 2] =
+        [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    TOOLS[usize::from(code_updates)].get_or_init(|| build_owner_tools(code_updates))
+}
+fn build_owner_tools(code_updates: bool) -> Vec<Value> {
     let mut definitions = vec![
         tools::function(
             "server_review",

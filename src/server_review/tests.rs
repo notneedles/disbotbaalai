@@ -4,7 +4,7 @@ use crate::{
         Engine,
         tests::{MockApi, MockModel, owner, tool},
     },
-    security::OWNER_IDS,
+    security::owner_ids,
 };
 use async_trait::async_trait;
 use std::sync::{Arc, atomic::Ordering};
@@ -87,7 +87,7 @@ async fn public_review_and_spoofed_owner_are_rejected_before_any_io() {
 
 #[tokio::test]
 async fn slash_review_uses_one_tool_free_model_call_and_keeps_conversation_context() {
-    for user in OWNER_IDS {
+    for user in owner_ids().iter().copied() {
         let (store, api) = fixture().await;
         let model = Arc::new(MockModel::scripted(vec![
             json!({"role":"assistant","content":"Avis : l’accueil manque de clarté. Priorité : clarifier #general."}),

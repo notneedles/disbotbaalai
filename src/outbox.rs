@@ -7,7 +7,11 @@ use anyhow::{Result, ensure};
 use reqwest::Method;
 use serde_json::json;
 use sqlx::Row;
-pub async fn enqueue(store: &Store, actor: Actor, text: &str) -> Result<()> {
+pub async fn enqueue<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    actor: Actor,
+    text: &str,
+) -> Result<()> {
     actor.require_owner()?;
     sqlx::query("INSERT INTO notification_outbox(id,actor,content) VALUES(?,?,?)")
         .bind(uuid::Uuid::new_v4().simple().to_string())
@@ -18,7 +22,7 @@ pub async fn enqueue(store: &Store, actor: Actor, text: &str) -> Result<()> {
                 .next()
                 .unwrap_or_default(),
         )
-        .execute(&store.pool)
+        .execute(executor)
         .await?;
     Ok(())
 }

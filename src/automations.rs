@@ -304,7 +304,7 @@ impl AutomationService {
             let claim=sqlx::query("INSERT OR IGNORE INTO automation_runs(automation_id,occurrence,status) SELECT ?,?,'queued' WHERE EXISTS(SELECT 1 FROM automations WHERE id=? AND enabled=1 AND next_run=?)").bind(&id).bind(due.to_string()).bind(&id).bind(due).execute(&mut *tx).await?;
             if claim.rows_affected() == 1 {
                 if let Some(text) = text {
-                    queue(&mut tx, actor, &redact(&text, &self.secrets)).await?;
+                    crate::outbox::enqueue(&mut *tx, actor, &redact(&text, &self.secrets)).await?;
                 }
                 if matches!(kind, Kind::TicketAlert) {
                     let tickets=sqlx::query("SELECT t.id,t.channel_id,d.priority FROM tickets t JOIN ticket_details d ON d.ticket_id=t.id WHERE t.guild_id=? AND t.status='open' AND d.state!='resolved' AND d.last_activity<=? AND (d.alerted_at IS NULL OR d.alerted_at<d.last_activity) ORDER BY d.last_activity LIMIT 20").bind(guild.to_string()).bind(now-i64::from(config.inactivity_seconds)).fetch_all(&mut *tx).await?;
@@ -328,7 +328,7 @@ impl AutomationService {
                                 .execute(&mut *tx)
                                 .await?;
                         }
-                        queue(&mut tx, actor, &text).await?;
+                        crate::outbox::enqueue(&mut *tx, actor, &text).await?;
                     }
                 }
             }
@@ -346,23 +346,4 @@ impl AutomationService {
             "Server {guild} — last 24 hours\nWelcome deliveries: {joins}\nOpen unresolved tickets: {tickets} ({unassigned} unassigned, {urgent} urgent)\nManagement jobs: {completed} completed, {attention} need attention\nAsk for ticket lists or job status for details. No AI call was used for this report."
         ))
     }
-}
-async fn queue(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    actor: Actor,
-    text: &str,
-) -> Result<()> {
-    actor.require_owner()?;
-    sqlx::query("INSERT INTO notification_outbox(id,actor,content) VALUES(?,?,?)")
-        .bind(uuid::Uuid::new_v4().simple().to_string())
-        .bind(serde_json::to_string(&actor)?)
-        .bind(
-            crate::commands::split_message(text)
-                .into_iter()
-                .next()
-                .unwrap_or_default(),
-        )
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
 }

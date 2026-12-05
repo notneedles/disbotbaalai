@@ -4,7 +4,7 @@ use crate::{
         MANAGE_MESSAGES, MANAGE_ROLES, SEND, VIEW, World,
     },
     embeds::{self, Embed},
-    security::{Actor, OWNER_IDS, is_owner_record, owner_ids_json},
+    security::{Actor, is_owner_record, owner_ids, owner_ids_json},
     store::Store,
 };
 use anyhow::{Result, bail, ensure};
@@ -784,8 +784,9 @@ impl TicketService {
             json!({"id":self.api.bot_id().to_string(),"type":1,"allow":bot_bits.to_string(),"deny":"0"}),
             json!({"id":actor.user.to_string(),"type":1,"allow":member_bits.to_string(),"deny":"0"}),
         ];
-        for owner in OWNER_IDS
-            .into_iter()
+        for owner in owner_ids()
+            .iter()
+            .copied()
             .filter(|id| *id != actor.user && *id != self.api.bot_id())
         {
             match world.member(self.api.as_ref(),&owner.to_string()).await {

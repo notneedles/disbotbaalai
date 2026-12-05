@@ -9,6 +9,7 @@ pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 pub struct Config {
     pub discord_token: String,
     pub anthropic_key: String,
+    pub owners: Vec<u64>,
     pub database_url: String,
     pub test_guild: Option<u64>,
 }
@@ -27,6 +28,7 @@ impl Config {
         Ok(Self {
             discord_token: secret("DISCORD_TOKEN")?,
             anthropic_key: secret("ANTHROPIC_API_KEY")?,
+            owners: crate::security::parse_owners(&secret("OWNER_IDS")?)?,
             database_url: std::env::var("DATABASE_URL")
                 .unwrap_or_else(|_| "sqlite://data/botai.db".into()),
             test_guild: std::env::var("TEST_GUILD_ID")
