@@ -49,7 +49,7 @@ pub async fn review(
     send(ctx, reply).await
 }
 
-/// Talk to botai. Server control is available only to the bot owner.
+/// Talk to botai. It can moderate within your own Discord permissions.
 #[poise::command(slash_command)]
 pub async fn chat(
     ctx: Context<'_>,
@@ -70,7 +70,7 @@ pub async fn chat(
 /// Show botai's commands and owner-only capabilities.
 #[poise::command(slash_command)]
 pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
-    send(ctx, Reply {text: "Mention me or reply to my messages to talk here. After starting a conversation, the owner can continue without mentioning me for ten minutes. /chat, /help, /reset and owner-only /review are the slash commands. /review analyses this server and gives an honest report with concrete improvements; it never applies changes. Ask me naturally to manage the server, remember instructions, save/run workflows, send real embed panels, create working ticket menus/buttons, research Discord documentation, learn and implement a missing tool, check learning status, inspect my code, or update it. Only the owner can control or teach me. You can also request persistent management jobs with saved progress, parameterized workflow templates, channel/role aliases, ticket claims/assignments/priorities/transcripts, opt-in join roles and scheduled reminders/reports, configuration snapshots, and AI usage/budget controls. The native shortcuts 'AI budget' and 'job status <id>' work even when the AI budget is exhausted. Owner requests execute directly, including role assignments and server changes; no confirmation is required. Code changes are tested before restart; ask for update status while they build.".into(),}).await
+    send(ctx, Reply {text: "Mention me or reply to my messages to talk here. After starting a conversation, the owner can continue without mentioning me for ten minutes. /chat, /help, /reset and owner-only /review are the slash commands. /review analyses this server and gives an honest report with concrete improvements; it never applies changes. Ask me naturally to manage the server, remember instructions, save/run workflows, send real embed panels, create working ticket menus/buttons, research Discord documentation, learn and implement a missing tool, check learning status, inspect my code, or update it. Only the owner can control or teach me. Any member can ask me to change a nickname, kick, ban, unban, time out or give a role: I act only within that member's own Discord permissions and role position. The owner can also request persistent management jobs with saved progress, parameterized workflow templates, channel/role aliases, ticket claims/assignments/priorities/transcripts, opt-in join roles and scheduled reminders/reports, configuration snapshots, and AI usage/budget controls. The native shortcuts 'AI budget' and 'job status <id>' work even when the AI budget is exhausted. Owner requests execute directly, including role assignments and server changes; no confirmation is required. Code changes are tested before restart; ask for update status while they build.".into(),}).await
 }
 /// Clear your conversation history without deleting lessons or workflows.
 #[poise::command(slash_command)]

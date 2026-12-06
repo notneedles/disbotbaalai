@@ -185,7 +185,7 @@ async fn public_short_question_never_reads_private_update_history() {
         .await
         .unwrap();
     assert_eq!(reply.text, "Which issue?");
-    assert!(model.requests.lock().await[0].1.is_empty());
+    assert!(only_member_tool(&model.requests.lock().await[0].1));
 }
 
 #[tokio::test]

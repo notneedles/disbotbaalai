@@ -152,6 +152,25 @@ impl Store {
         outcome: &str,
     ) -> Result<()> {
         actor.require_owner()?;
+        self.journal(actor, action, approval, outcome).await
+    }
+    /// Record moderation that a member obtained through their own Discord permissions.
+    pub async fn audit_member(&self, actor: Actor, action: &str, outcome: &str) -> Result<()> {
+        self.journal(
+            actor,
+            action,
+            Some("member's own Discord permissions"),
+            outcome,
+        )
+        .await
+    }
+    async fn journal(
+        &self,
+        actor: Actor,
+        action: &str,
+        approval: Option<&str>,
+        outcome: &str,
+    ) -> Result<()> {
         sqlx::query("INSERT INTO audit (requester, guild_id, action, approval, outcome) VALUES (?, ?, ?, ?, ?)")
             .bind(actor.user.to_string()).bind(actor.guild.map(|g| g.to_string())).bind(action).bind(approval).bind(outcome).execute(&self.pool).await?;
         Ok(())

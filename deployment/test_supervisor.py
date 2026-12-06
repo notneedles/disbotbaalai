@@ -6,6 +6,8 @@ import signal
 import tempfile
 import unittest
 from unittest.mock import patch
+# The updater reads its owner list at import; test_updater relies on this value.
+os.environ["OWNER_IDS"] = "100000000000000001"
 import updater
 
 

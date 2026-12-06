@@ -11,6 +11,7 @@ mod inspection;
 pub mod jobs;
 pub mod learning;
 pub mod management;
+pub mod member_actions;
 mod mentions;
 pub mod message_copy;
 pub mod outbox;

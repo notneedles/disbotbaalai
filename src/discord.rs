@@ -14,6 +14,17 @@ pub use errors::DiscordHttpError;
 pub trait DiscordApi: Send + Sync {
     fn bot_id(&self) -> u64;
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value>;
+    /// Like `call`, with a reason shown in the server's audit log.
+    async fn call_with_reason(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        reason: &str,
+    ) -> Result<Value> {
+        let _ = reason;
+        self.call(method, path, body).await
+    }
 }
 
 pub struct DiscordRest {
@@ -55,7 +66,13 @@ impl DiscordRest {
     pub fn set_bot_id(&self, id: u64) {
         self.bot_id.store(id, Ordering::Relaxed);
     }
-    async fn request(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        reason: Option<&str>,
+    ) -> Result<Value> {
         ensure!(self.bot_id() != 0, "Discord connection is not ready.");
         // One shared gate also covers global limits. Hold it until headers/body
         // have been processed, so concurrent calls cannot pass a new cooldown.
@@ -82,6 +99,9 @@ impl DiscordRest {
                 );
             if let Some(body) = &body {
                 request = request.json(body);
+            }
+            if let Some(reason) = reason {
+                request = request.header("X-Audit-Log-Reason", audit_reason(reason));
             }
             // Only an explicit 429 is known to have rejected this request.
             // Transport errors, malformed success bodies and 5xx are never retried.
@@ -157,9 +177,42 @@ impl DiscordApi for DiscordRest {
         self.bot_id.load(Ordering::Relaxed)
     }
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
-        tokio::time::timeout(Duration::from_secs(90),self.request(method,path,body)).await
+        self.bounded(method, path, body, None).await
+    }
+    async fn call_with_reason(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        reason: &str,
+    ) -> Result<Value> {
+        self.bounded(method, path, body, Some(reason)).await
+    }
+}
+impl DiscordRest {
+    async fn bounded(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        reason: Option<&str>,
+    ) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(90),self.request(method,path,body,reason)).await
             .map_err(|_|anyhow::anyhow!("Discord request exceeded its time budget; the outcome may be unknown. No uncertain request was retried."))?
     }
+}
+
+/// Discord reads the audit-log reason header as URL-encoded UTF-8.
+fn audit_reason(reason: &str) -> String {
+    let mut encoded = String::new();
+    for byte in reason.chars().take(300).collect::<String>().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn valid_seconds(seconds: f64) -> Option<Duration> {
@@ -243,6 +296,8 @@ pub fn sanitize_data(value: &mut Value) {
     }
 }
 
+pub const KICK_MEMBERS: u64 = 1 << 1;
+pub const BAN_MEMBERS: u64 = 1 << 2;
 pub const ADMIN: u64 = 1 << 3;
 pub const MANAGE_CHANNELS: u64 = 1 << 4;
 pub const MANAGE_GUILD: u64 = 1 << 5;
@@ -254,6 +309,7 @@ pub const HISTORY: u64 = 1 << 16;
 pub const MANAGE_MESSAGES: u64 = 1 << 13;
 pub const CHANGE_NICKNAME: u64 = 1 << 26;
 pub const MANAGE_NICKNAMES: u64 = 1 << 27;
+pub const MODERATE_MEMBERS: u64 = 1 << 40;
 
 pub struct World {
     pub id: u64,
@@ -286,9 +342,20 @@ impl World {
         })
     }
     pub fn base_permissions(&self) -> Result<u64> {
+        self.member_permissions(&self.me)
+    }
+    /// Server-wide permissions of any member, as Discord computes them: the
+    /// server owner and administrators hold every permission.
+    pub fn member_permissions(&self, member: &Value) -> Result<u64> {
+        if member["user"]["id"]
+            .as_str()
+            .is_some_and(|user| self.guild["owner_id"].as_str() == Some(user))
+        {
+            return Ok(u64::MAX);
+        }
         let mut permissions = 0;
         for role in &self.roles {
-            if id(role)? == self.id || has_role(&self.me, id(role)?) {
+            if id(role)? == self.id || has_role(member, id(role)?) {
                 permissions |= bits(&role["permissions"])?;
             }
         }
@@ -297,6 +364,9 @@ impl World {
         } else {
             permissions
         })
+    }
+    pub fn is_owner(&self, user: u64) -> bool {
+        self.guild["owner_id"].as_str() == Some(user.to_string().as_str())
     }
     pub fn permissions(&self, channel: Option<u64>) -> Result<u64> {
         if let Some(id) = channel
@@ -503,10 +573,10 @@ impl World {
         member: u64,
         timeout: bool,
     ) -> Result<()> {
+        ensure!(member != self.bot, "The bot cannot moderate itself.");
         ensure!(
-            member != self.bot
-                && self.guild["owner_id"].as_str() != Some(member.to_string().as_str()),
-            "Cannot moderate the bot or the server owner."
+            !self.is_owner(member),
+            "Discord does not let a bot moderate or rename the server owner."
         );
         let member = self.member(api, &member.to_string()).await?;
         ensure!(

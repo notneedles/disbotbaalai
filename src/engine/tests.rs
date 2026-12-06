@@ -47,6 +47,8 @@ pub(crate) struct MockApi {
     pub(crate) get_values: Mutex<HashMap<String, Value>>,
     pub(crate) messages: Mutex<Vec<Value>>,
     pub(crate) write_errors: Mutex<HashMap<String, crate::discord::DiscordHttpError>>,
+    /// Audit-log reasons sent with writes made for a member.
+    pub(crate) reasons: Mutex<Vec<String>>,
     extra_roles: Mutex<Vec<Value>>,
 }
 impl Default for MockApi {
@@ -68,6 +70,7 @@ impl Default for MockApi {
                 json!({"id":"70","author":{"id":"99"},"content":"hello"}),
                 json!({"id":"71","author":{"id":"2"},"content":"hello"}),
             ]),
+            reasons: Mutex::new(Vec::new()),
             extra_roles: Mutex::new(Vec::new()),
         }
     }
@@ -76,6 +79,16 @@ impl Default for MockApi {
 impl DiscordApi for MockApi {
     fn bot_id(&self) -> u64 {
         99
+    }
+    async fn call_with_reason(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        reason: &str,
+    ) -> Result<Value> {
+        self.reasons.lock().await.push(reason.into());
+        self.call(method, path, body).await
     }
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         if method != Method::GET {
@@ -144,6 +157,10 @@ pub(crate) fn owner() -> Actor {
         guild: Some(10),
     }
 }
+/// A member who is not the owner is offered the moderation tool and nothing else.
+pub(crate) fn only_member_tool(tools: &[Value]) -> bool {
+    tools.len() == 1 && tools[0]["function"]["name"] == "member_actions"
+}
 pub(crate) fn tool(name: &str, args: Value) -> Value {
     json!({"role":"assistant","content":null,"provider_metadata":{"signature":"keep-me"},"tool_calls":[{"id":"call-1","type":"function","function":{"name":name,"arguments":args.to_string()}}]})
 }
@@ -170,7 +187,7 @@ async fn setup(script: Vec<Value>) -> (Engine, Arc<MockApi>, Arc<MockModel>) {
 }
 
 #[tokio::test]
-async fn public_chat_has_no_tools_private_lessons_or_other_users_history() {
+async fn public_chat_has_one_moderation_tool_no_private_lessons_or_other_users_history() {
     let (engine, api, model) = setup(vec![]).await;
     engine
         .teach(owner(), "PRIVATE LESSON", false)
@@ -185,7 +202,7 @@ async fn public_chat_has_no_tools_private_lessons_or_other_users_history() {
         .unwrap();
     let calls = model.requests.lock().await;
     for (messages, tools) in calls.iter() {
-        assert!(tools.is_empty());
+        assert!(only_member_tool(tools));
         let text = serde_json::to_string(messages).unwrap();
         assert!(!text.contains("PRIVATE LESSON"));
         assert!(text.contains("PUBLIC LESSON"));
@@ -1211,7 +1228,7 @@ async fn public_status_question_does_not_access_the_private_updater() {
         .unwrap();
     assert_eq!(reply.text, "Done.");
     assert_eq!(model.requests.lock().await.len(), 1);
-    assert!(model.requests.lock().await[0].1.is_empty());
+    assert!(only_member_tool(&model.requests.lock().await[0].1));
     assert_eq!(api.reads.load(Ordering::Relaxed), 0);
 }
 

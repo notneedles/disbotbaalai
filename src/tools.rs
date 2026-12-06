@@ -120,7 +120,7 @@ pub enum Action {
         remove: bool,
     },
     Moderate {
-        /// "me"/"moi" targets the owner; "bot"/"yourself"/"toi-même" targets the bot.
+        /// "me"/"moi" targets the requester; "bot"/"yourself"/"toi-même" targets the bot.
         member: String,
         operation: Moderation,
         reason: Option<String>,
@@ -251,7 +251,21 @@ pub async fn prepare(actor: Actor, api: &dyn DiscordApi, action: Action) -> Resu
     let guild = actor.guild.ok_or_else(|| {
         anyhow::anyhow!("Select a server by name or ID before managing it from DMs.")
     })?;
-    let mut world = World::fetch(api, guild).await?;
+    let world = World::fetch(api, guild).await?;
+    build(actor, api, world, action).await
+}
+
+/// Turn one action into Discord requests, checked against the bot's own
+/// permissions and role position. This does not decide who may ask: `prepare`
+/// admits the bot owner, and `member_actions` admits a server member only for
+/// what Discord would let that member do by hand.
+pub(crate) async fn build(
+    actor: Actor,
+    api: &dyn DiscordApi,
+    mut world: World,
+    action: Action,
+) -> Result<Prepared> {
+    let guild = world.id;
     let message_target = match &action {
         Action::SendMessage { channel, .. }
         | Action::EditMessage { channel, .. }
@@ -709,19 +723,19 @@ pub async fn prepare(actor: Actor, api: &dyn DiscordApi, action: Action) -> Resu
                     Method::DELETE,
                     format!("/guilds/{guild}/members/{member}"),
                     None,
-                    1 << 1,
+                    discord::KICK_MEMBERS,
                 ),
                 Moderation::Ban => (
                     Method::PUT,
                     format!("/guilds/{guild}/bans/{member}"),
                     Some(json!({"delete_message_seconds":0})),
-                    1 << 2,
+                    discord::BAN_MEMBERS,
                 ),
                 Moderation::Unban => (
                     Method::DELETE,
                     format!("/guilds/{guild}/bans/{member}"),
                     None,
-                    1 << 2,
+                    discord::BAN_MEMBERS,
                 ),
                 Moderation::Timeout => {
                     let duration = duration_seconds
@@ -740,14 +754,14 @@ pub async fn prepare(actor: Actor, api: &dyn DiscordApi, action: Action) -> Resu
                         Method::PATCH,
                         format!("/guilds/{guild}/members/{member}"),
                         Some(json!({"communication_disabled_until":timestamp.to_string()})),
-                        1 << 40,
+                        discord::MODERATE_MEMBERS,
                     )
                 }
                 Moderation::ClearTimeout => (
                     Method::PATCH,
                     format!("/guilds/{guild}/members/{member}"),
                     Some(json!({"communication_disabled_until":null})),
-                    1 << 40,
+                    discord::MODERATE_MEMBERS,
                 ),
                 Moderation::Nickname => {
                     let nickname = nickname.ok_or_else(|| {

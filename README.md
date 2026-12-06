@@ -1,10 +1,11 @@
 # botai
 
-A Discord bot written in Rust ([Poise](https://github.com/serenity-rs/poise) + [Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview)). Everyone can chat with it. Its owner can run a whole server by talking to it: channels, roles, moderation, tickets, welcome messages, scheduled reports, and even new features that the bot writes, tests and deploys itself.
+A Discord bot written in Rust ([Poise](https://github.com/serenity-rs/poise) + [Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview)). Everyone can chat with it, and members can ask it to moderate within their own Discord permissions. Its owner can run a whole server by talking to it: channels, roles, moderation, tickets, welcome messages, scheduled reports, and even new features that the bot writes, tests and deploys itself.
 
 ## Features
 
 - **Chat for everyone**: `/chat`, `/help`, `/reset`, or just mention the bot or reply to it.
+- **Moderation for members**: nicknames, kick, ban, timeout and roles, limited to what each member's own Discord permissions and role allow.
 - **Server administration by conversation** (owner only): channels and categories, roles and permissions, moderation, nicknames, messages, pins, invites, threads, forum posts, voice and Stage controls, scheduled events, AutoMod rules, emoji and webhooks.
 - **Message cards and embeds**: modern Discord cards with buttons by default, classic embeds on request, and exact copies of an existing embed from a message link.
 - **Tickets**: panels with a menu or buttons, private ticket channels, assignment, priorities and text transcripts.
@@ -49,7 +50,27 @@ After editing `.env`, run `docker compose up -d --force-recreate`.
 
 Put your own Discord user ID in `OWNER_IDS`. To find it, turn on Developer Mode in Discord (Settings → Advanced), right-click your name and choose **Copy User ID**.
 
-Only those IDs can administer servers, teach lessons, run jobs or update the bot's code. Everyone else can only chat. The list is read once at startup. It cannot be changed from Discord, and the bot's self-updates cannot change it either.
+Only those IDs can administer servers, teach lessons, run jobs or update the bot's code. The list is read once at startup. It cannot be changed from Discord, and the bot's self-updates cannot change it either.
+
+## What other members can do
+
+Anyone can chat. In a server, a member can also ask the bot to moderate, and the bot acts only if Discord would let that member do the same thing by hand:
+
+| Request | Permission the member needs | Role rule |
+|---|---|---|
+| Change their own nickname | Change Nickname | none |
+| Change someone else's nickname | Manage Nicknames | target below the member |
+| Kick | Kick Members | target below the member |
+| Ban, unban | Ban Members | for a ban, target below the member |
+| Time out, end a timeout | Timeout Members | target below the member |
+| Give or remove a role | Manage Roles | role below the member's highest role |
+
+- "Below" means a strictly lower highest role. The server owner and administrators hold every permission, but only the server owner is exempt from the role rule, and nobody can act on the server owner.
+- The bot has to be able to do it too: it needs the same permission and a role above the target. Discord never lets a bot rename or moderate the server owner.
+- These checks run in code on the member's real Discord roles. The AI cannot skip them, and what a message claims does not count.
+- Each action appears in the server's audit log with the name of the member who asked.
+
+Everything else stays reserved for the owner.
 
 ## Using it
 
@@ -74,7 +95,7 @@ AI budget
 
 How it behaves:
 
-- **No confirmation step.** An owner request runs immediately. The bot asks only when a target or intent is ambiguous.
+- **No confirmation step.** An owner request, or a member's moderation request, runs immediately. The bot asks only when a target or intent is ambiguous.
 - **Discord rules still apply.** The bot needs the matching permission and a high enough role for each action.
 - **It stops at the first failure.** A write with an uncertain outcome is never repeated automatically.
 - **Mentions are suppressed.** Only the person who asked can be pinged, and only when they ask for it.

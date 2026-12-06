@@ -32,6 +32,8 @@ impl Response {
 pub struct Request {
     pub method: String,
     pub path: String,
+    /// The raw request line and header lines.
+    pub headers: String,
     pub body: Value,
     pub at: Instant,
 }
@@ -89,6 +91,7 @@ where
             let request = Request {
                 method: first.next().unwrap().into(),
                 path: first.next().unwrap().into(),
+                headers: headers.to_string(),
                 body: if length == 0 {
                     Value::Null
                 } else {

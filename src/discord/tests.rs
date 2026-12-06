@@ -46,6 +46,37 @@ fn client(endpoint: &str) -> DiscordRest {
     client
 }
 #[tokio::test]
+async fn a_reason_is_sent_url_encoded_for_the_audit_log_only_when_given() {
+    let (endpoint, task) = server(vec![Response::empty(), Response::empty()]).await;
+    let api = client(&endpoint);
+    api.call_with_reason(
+        Method::DELETE,
+        "/guilds/10/members/2",
+        None,
+        "Requested by léa (4): spam & ads",
+    )
+    .await
+    .unwrap();
+    api.call(Method::DELETE, "/guilds/10/members/3", None)
+        .await
+        .unwrap();
+    let requests = task.await.unwrap();
+    assert!(
+        requests[0].headers.to_lowercase().contains(
+            "x-audit-log-reason: requested%20by%20l%c3%a9a%20%284%29%3a%20spam%20%26%20ads"
+        ),
+        "{}",
+        requests[0].headers
+    );
+    assert!(
+        !requests[1]
+            .headers
+            .to_lowercase()
+            .contains("x-audit-log-reason")
+    );
+    assert_eq!(audit_reason(&"é".repeat(400)).len(), 300 * 6);
+}
+#[tokio::test]
 async fn explicit_429_rejection_retries_the_exact_body_after_the_longest_reported_delay() {
     let mut limited = Response::json(429, json!({"retry_after":0.025,"global":false}));
     limited.headers.push(("Retry-After".into(), "0.005".into()));
