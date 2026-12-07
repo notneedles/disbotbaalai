@@ -95,27 +95,27 @@ pub async fn run(actor: Actor, api: &dyn DiscordApi, args: MemberAction) -> Resu
                 &plan.audit_reason,
             )
             .await;
-        match sent {
-            Ok(_) => {}
-            // Discord answered with a rejection, so the action did not happen.
-            Err(error)
-                if error
-                    .downcast_ref::<DiscordHttpError>()
-                    .is_some_and(|rejection| rejection.status < 500) =>
-            {
-                return Ok(Outcome::Refused(format!(
-                    "Discord rejected the request: {error}"
-                )));
-            }
-            Err(error) => {
-                return Err(error.context(format!(
-                    "Unconfirmed: \"{}\" may or may not have been applied. Check the server before trying again",
-                    plan.summary
-                )));
-            }
+        if let Err(error) = sent {
+            return failed_write(error, &plan.summary);
         }
     }
     Ok(Outcome::Done(plan.summary))
+}
+
+/// Sorts a failed Discord write. A rejection from Discord means it did not
+/// happen; after anything else the result is unknown, which is an error.
+pub(crate) fn failed_write(error: anyhow::Error, summary: &str) -> Result<Outcome> {
+    if error
+        .downcast_ref::<DiscordHttpError>()
+        .is_some_and(|rejection| rejection.status < 500)
+    {
+        return Ok(Outcome::Refused(format!(
+            "Discord rejected the request: {error}"
+        )));
+    }
+    Err(error.context(format!(
+        "Unconfirmed: \"{summary}\" may or may not have been applied. Check the server before trying again"
+    )))
 }
 
 async fn plan(actor: Actor, api: &dyn DiscordApi, args: MemberAction) -> Result<Plan> {

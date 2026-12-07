@@ -49,6 +49,9 @@ pub(crate) struct MockApi {
     pub(crate) write_errors: Mutex<HashMap<String, crate::discord::DiscordHttpError>>,
     /// Audit-log reasons sent with writes made for a member.
     pub(crate) reasons: Mutex<Vec<String>>,
+    /// What the CDN serves; any other URL fails to download.
+    pub(crate) cdn: Mutex<HashMap<String, Vec<u8>>>,
+    pub(crate) downloads: Mutex<Vec<String>>,
     extra_roles: Mutex<Vec<Value>>,
 }
 impl Default for MockApi {
@@ -71,6 +74,8 @@ impl Default for MockApi {
                 json!({"id":"71","author":{"id":"2"},"content":"hello"}),
             ]),
             reasons: Mutex::new(Vec::new()),
+            cdn: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(Vec::new()),
             extra_roles: Mutex::new(Vec::new()),
         }
     }
@@ -89,6 +94,13 @@ impl DiscordApi for MockApi {
     ) -> Result<Value> {
         self.reasons.lock().await.push(reason.into());
         self.call(method, path, body).await
+    }
+    async fn cdn_file(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.downloads.lock().await.push(url.into());
+        let bytes = self.cdn.lock().await.get(url).cloned();
+        let bytes = bytes.ok_or_else(|| anyhow::anyhow!("Could not download the image."))?;
+        ensure!(bytes.len() <= max_bytes, "The image is too large.");
+        Ok(bytes)
     }
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         if method != Method::GET {

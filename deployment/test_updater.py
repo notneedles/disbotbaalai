@@ -270,7 +270,9 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual((self.worker.current/'README.md').read_text(), 'Original\n')
         self.worker.outcome(job_id, True)
         self.assertEqual((self.worker.current/'README.md').read_text(), 'Repaired\n')
-        self.assertIn('is live after 1 automatic repair', notification(self.worker.job(job_id)))
+        notice = notification(self.worker.job(job_id))
+        self.assertIn('is live after 1 automatic repair', notice)
+        self.assertIn('send it again', notice)
 
     def test_repair_limit_stops_repeated_invalid_code_without_changing_live_source(self):
         job_id = self.rejected_candidate()

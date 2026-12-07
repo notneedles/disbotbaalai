@@ -25,6 +25,10 @@ pub trait DiscordApi: Send + Sync {
         let _ = reason;
         self.call(method, path, body).await
     }
+    /// Downloads a file from Discord's CDN, without the bot token.
+    async fn cdn_file(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        crate::images::download(url, max_bytes).await
+    }
 }
 
 pub struct DiscordRest {

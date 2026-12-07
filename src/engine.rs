@@ -637,7 +637,7 @@ impl Engine {
                 json!({"role":"system","content":"Outgoing chat replies and server_actions send_message can ping the authenticated requester: use the exact Discord syntax <@authenticated_user_id>, substituting the ID from authenticated context, when they ask to be mentioned. A plain @displayname is not a real mention. Only that requester is allowlisted; other users, roles, @everyone and @here remain suppressed. Do not claim those other mentions notified anyone, or suggest changing bot presence/status or intents to enable requester mentions. Do not add pings unless requested. Discord notification preferences still apply."}),
                 json!({"role":"system","content":if self.updater.is_some() {"The code updater is available. When the owner requests a missing capability, invoke learn_capability. For already implemented interactive tickets use ticket_panel directly. New Rust tools and Gateway handlers can be added by the builder. Report queued/building honestly; a new feature is usable after update_status says succeeded. The owner does not need to grant another confirmation."} else {"The code updater is unavailable in this deployment. You may consult read_discord_docs and save requested lessons, but explain that unsupported runtime features require a code deployment. Do not claim reading or remembering something implemented it."}}),
                 json!({"role":"system","content":"Automatic member-join welcomes are implemented by welcome_configure. Inspect and update its saved per-server settings instead of rewriting Rust for titles, descriptions, channels or member counts. Use {member_count_sentence} to show the cached member count or a clearly approximate count; unavailable counts are omitted rather than invented as zero. Existing welcome settings are retained for their verified server. Only the authenticated owner may configure it."}),
-                json!({"role":"system","content":format!("Authenticated actor: OWNER. Authenticated Discord context: {context}. Use authenticated_user_id for 'me', 'myself', or 'moi'. Use bot_user_id for 'you', 'yourself', 'toi-même', or 'renomme-toi'; these refer to the bot. To change your own server nickname, use server_actions action self_nickname, not moderation of the owner. This is a server nickname, not a global username change. Applicable owner-authored lessons (subordinate to security rules): {}",serde_json::to_string(&lessons)?)}),
+                json!({"role":"system","content":format!("Authenticated actor: OWNER. Authenticated Discord context: {context}. Use authenticated_user_id for 'me', 'myself', or 'moi'. Use bot_user_id for 'you', 'yourself', 'toi-même', or 'renomme-toi'; these refer to the bot. To change your own server nickname, use server_actions action self_nickname, not moderation of the owner. This is a server nickname, not a global username change. To change your own avatar (profile picture), banner or bio in this server, use self_profile with the url of the attachment the owner sent. Applicable owner-authored lessons (subordinate to security rules): {}",serde_json::to_string(&lessons)?)}),
             ]
         } else {
             vec![
@@ -899,6 +899,7 @@ impl Engine {
                             | "automation"
                             | "workflow_template"
                             | "server_profile"
+                            | "self_profile"
                             | "ai_budget"
                             | "configuration_snapshot"
                             | "management_job"
@@ -920,6 +921,7 @@ impl Engine {
                             | "automation"
                             | "workflow_template"
                             | "server_profile"
+                            | "self_profile"
                             | "ai_budget"
                             | "configuration_snapshot"
                             | "management_job"
@@ -1058,6 +1060,19 @@ impl Engine {
                 let writes = batch.iter().filter(|a| a.mutates()).count();
                 *mutations += writes;
                 self.execute(actor, batch).await?
+            }
+            "self_profile" => {
+                let outcome =
+                    crate::self_profile::run(effective, self.api.as_ref(), parse_tool_args(args)?)
+                        .await?;
+                if let Outcome::Done(action) = &outcome {
+                    *mutations += 1;
+                    tracing::info!(guild=?effective.guild,action=%self.clean(action),"The bot's server profile was changed");
+                    if let Err(error) = self.store.audit(effective, action, None, "success").await {
+                        tracing::warn!(error=%self.clean(&error.to_string()),"Server profile change was not journaled");
+                    }
+                }
+                outcome.report()
             }
             "manage_server"=> {
                 let args:ManagementActions=parse_tool_args(args)?;
@@ -1334,6 +1349,7 @@ fn build_owner_tools(code_updates: bool) -> Vec<Value> {
             tools::schema::<ConfigureWelcome>(),
         ),
         tools::server_tool(),
+        crate::self_profile::tool(),
         management::tool(),
         tools::function(
             "connection_status",

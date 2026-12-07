@@ -135,7 +135,7 @@ def notification(job):
     repairs = job.get("repair_attempts", 0)
     if job["status"] == "succeeded":
         suffix = f" after {repairs} automatic repair(s)" if repairs else ""
-        return f"Code update {job['id']} is live{suffix}. Checks passed and I restarted."
+        return f"Code update {job['id']} is live{suffix}. Checks passed and I restarted. If a request was waiting for this update, send it again: it was not carried out."
     lines = job.get("log_tail", "").splitlines()
     diagnostic = next((line.strip() for line in lines if line.lstrip().startswith(("error:", "error[", "SyntaxError:", "test result: FAILED"))), "")
     detail = job.get("error", job.get("stage", "unknown failure"))

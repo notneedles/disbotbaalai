@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Duration;
 
 pub(super) async fn prepare(
     p: &mut Prepared,
@@ -14,7 +13,7 @@ pub(super) async fn prepare(
             w.require(None, CREATE_EXPRESSIONS)?;
             p.guards.push(Guard::Permission(None, CREATE_EXPRESSIONS));
             let roles = role_ids(p, w, &roles)?;
-            let image = image_data(&image).await?;
+            let image = image_data(api, &image).await?;
             write(
                 p,
                 Method::POST,
@@ -174,63 +173,13 @@ fn role_ids(p: &mut Prepared, w: &World, roles: &[String]) -> Result<Vec<String>
     Ok(output)
 }
 
-async fn image_data(source: &str) -> Result<String> {
+async fn image_data(api: &dyn DiscordApi, source: &str) -> Result<String> {
     if source.starts_with("data:") {
         validate_image_data(source)?;
         return Ok(source.into());
     }
-    let url = reqwest::Url::parse(source).map_err(|_| {
-        anyhow::anyhow!("Provide a PNG/JPEG/GIF data URI or HTTPS Discord CDN image URL.")
-    })?;
-    ensure!(
-        url.scheme() == "https"
-            && matches!(
-                url.host_str(),
-                Some("cdn.discordapp.com" | "media.discordapp.net")
-            )
-            && url.port().is_none_or(|port| port == 443)
-            && url.username().is_empty()
-            && url.password().is_none(),
-        "Only HTTPS Discord CDN image URLs are supported; other hosts and redirects are not fetched."
-    );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()?;
-    let mut response =
-        client.get(url).send().await.map_err(|_| {
-            anyhow::anyhow!("Could not fetch the Discord image; no emoji was created.")
-        })?;
-    ensure!(
-        response.status().is_success(),
-        "Discord image download failed with HTTP {}.",
-        response.status().as_u16()
-    );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            bytes.len() + chunk.len() <= 262144,
-            "Emoji image must be at most 256 KiB."
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
-    } else {
-        bail!("Emoji uploads require PNG, JPEG or GIF image bytes.")
-    };
-    let encoded = poise::serenity_prelude::CreateAttachment::bytes(bytes, "emoji").to_base64();
-    Ok(format!(
-        "data:{mime};base64,{}",
-        encoded
-            .strip_prefix("data:image/png;base64,")
-            .expect("Serenity base64 prefix")
-    ))
+    crate::images::cdn_url(source)?;
+    crate::images::data_uri(&api.cdn_file(source, 262144).await?)
 }
 fn validate_image_data(value: &str) -> Result<()> {
     let (prefix, data) = value
@@ -275,6 +224,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn assets_reject_untrusted_urls_and_invalid_image_data_before_fetching() {
+        let api = crate::engine::tests::MockApi::default();
         for url in [
             "http://127.0.0.1/image.png",
             "https://example.com/image.png",
@@ -284,12 +234,13 @@ mod tests {
             "data:image/png;base64,AAAA",
             "data:image/gif;base64,R0lGOD$=",
         ] {
-            assert!(image_data(url).await.is_err(), "accepted {url}");
+            assert!(image_data(&api, url).await.is_err(), "accepted {url}");
         }
         assert!(
-            image_data("data:image/png;base64,iVBORw0KGgo=")
+            image_data(&api, "data:image/png;base64,iVBORw0KGgo=")
                 .await
                 .is_ok()
         );
+        assert!(api.downloads.lock().await.is_empty());
     }
 }

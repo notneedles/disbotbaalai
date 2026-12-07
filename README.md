@@ -7,6 +7,7 @@ A Discord bot written in Rust ([Poise](https://github.com/serenity-rs/poise) + [
 - **Chat for everyone**: `/chat`, `/help`, `/reset`, or just mention the bot or reply to it.
 - **Moderation for members**: nicknames, kick, ban, timeout and roles, limited to what each member's own Discord permissions and role allow.
 - **Server administration by conversation** (owner only): channels and categories, roles and permissions, moderation, nicknames, messages, pins, invites, threads, forum posts, voice and Stage controls, scheduled events, AutoMod rules, emoji and webhooks.
+- **Its own server profile** (owner only): attach an image and ask it to change its avatar or banner on the server, or give it a bio. The global profile stays in the Discord Developer Portal.
 - **Message cards and embeds**: modern Discord cards with buttons by default, classic embeds on request, and exact copies of an existing embed from a message link.
 - **Tickets**: panels with a menu or buttons, private ticket channels, assignment, priorities and text transcripts.
 - **Welcomes and automation**: join messages, reminders, daily digests, inactivity alerts and an automatic join role. These run without AI calls.
@@ -122,7 +123,7 @@ When the owner asks for a missing capability, a builder reads the current source
 2. runs a protected policy test, the full test suite and Clippy,
 3. builds a release binary.
 
-The running bot stays online throughout. If everything passes, the supervisor restarts on the new binary and rolls back unless it reconnects to Discord within 90 seconds. A failed build gets up to two automatic repair attempts and never touches the running version.
+The running bot stays online throughout. If everything passes, the supervisor restarts on the new binary and rolls back unless it reconnects to Discord within 90 seconds. A failed build gets up to two automatic repair attempts and never touches the running version. The request that led to an update is not replayed: send it again once the bot says the update is live.
 
 The builder can edit Rust source and tests, new SQL migrations, `Cargo.toml`, `Cargo.lock` and this README. It cannot edit the update pipeline, the Docker setup or `.env`. The worker has no Discord token, no Anthropic key and no access to the database.
 
