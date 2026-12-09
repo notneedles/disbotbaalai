@@ -96,6 +96,21 @@ async fn explicit_429_rejection_retries_the_exact_body_after_the_longest_reporte
     assert!(requests[1].at.duration_since(requests[0].at) >= Duration::from_millis(70));
 }
 #[tokio::test]
+async fn a_429_with_a_non_json_body_still_retries_after_the_header_delay() {
+    let limited = Response {
+        status: 429,
+        headers: vec![("Retry-After".into(), "0.01".into())],
+        body: "<html>Too Many Requests</html>".into(),
+        delay: Duration::ZERO,
+    };
+    let (endpoint, task) = server(vec![limited, Response::empty()]).await;
+    client(&endpoint)
+        .call(Method::DELETE, "/test", None)
+        .await
+        .unwrap();
+    assert_eq!(task.await.unwrap().len(), 2);
+}
+#[tokio::test]
 async fn repeated_429_stops_at_three_attempts_without_recursion() {
     let (endpoint, task) = server(
         (0..3)
