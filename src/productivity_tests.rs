@@ -1153,3 +1153,32 @@ async fn a_former_owners_notification_fails_without_blocking_the_queue() {
             .unwrap();
     assert_eq!(status, "failed");
 }
+
+#[tokio::test]
+async fn a_former_owners_finished_job_does_not_block_other_job_reports() {
+    let (store, _, jobs) = fixture().await;
+    let former = Actor { user: 2, ..actor() };
+    for (id, who) in [("stale", former), ("current", actor())] {
+        sqlx::query("INSERT INTO management_jobs(id,actor,guild_id,channel_id,name,status) VALUES(?,?,'10','50','job','succeeded')")
+            .bind(id)
+            .bind(serde_json::to_string(&who).unwrap())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+    jobs.tick().await.unwrap();
+    let reports: Vec<String> = sqlx::query_scalar("SELECT content FROM notification_outbox")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].contains("Management job current"), "{reports:?}");
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM management_jobs WHERE notify=1"
+        )
+        .await,
+        0
+    );
+}
