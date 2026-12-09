@@ -128,7 +128,9 @@ impl DiscordRest {
                 *next = Instant::now()
                     + retry.or(reset).unwrap_or(Duration::from_secs(5))
                     + Duration::from_millis(50);
-                let data = read_json(response, 16000).await?;
+                // Proxies can answer 429 with an HTML or empty body; the
+                // Retry-After header alone is then enough to retry.
+                let data = read_json(response, 16000).await.unwrap_or_default();
                 let body_wait = data["retry_after"].as_f64().and_then(valid_seconds);
                 let delay = [retry, reset, body_wait].into_iter().flatten().max();
                 let Some(delay) = delay else {
