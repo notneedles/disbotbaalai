@@ -155,4 +155,4 @@ cargo test --locked live_model_ -- --ignored --test-threads=1 --skip live_model_
 
 ## License
 
-MIT
+[MIT](LICENSE)
