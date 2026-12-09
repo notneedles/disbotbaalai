@@ -487,8 +487,18 @@ impl JobService {
         let rows=sqlx::query("SELECT id,actor,status,detail FROM management_jobs WHERE notify=1 AND status IN ('succeeded','failed','uncertain','cancelled','paused') LIMIT 10").fetch_all(&self.store.pool).await?;
         for row in rows {
             let id: String = row.get("id");
-            let actor: Actor = serde_json::from_str(&row.get::<String, _>("actor"))?;
-            actor.require_owner()?;
+            // A job whose owner has since left OWNER_IDS gets no report, and
+            // must not stop the reports of the other finished jobs.
+            let Some(actor) = serde_json::from_str::<Actor>(&row.get::<String, _>("actor"))
+                .ok()
+                .filter(|actor| actor.is_owner())
+            else {
+                sqlx::query("UPDATE management_jobs SET notify=0 WHERE id=?")
+                    .bind(id)
+                    .execute(&self.store.pool)
+                    .await?;
+                continue;
+            };
             let (done,total):(i64,i64)=sqlx::query_as("SELECT COALESCE(SUM(status='succeeded'),0),COUNT(*) FROM management_steps WHERE job_id=?").bind(&id).fetch_one(&self.store.pool).await?;
             let content = self.clean(&format!(
                 "Management job {id}: {}. {done}/{total} steps completed. {}",
@@ -496,12 +506,7 @@ impl JobService {
                 row.get::<Option<String>, _>("detail").unwrap_or_default()
             ));
             let mut tx = self.store.pool.begin().await?;
-            sqlx::query("INSERT INTO notification_outbox(id,actor,content) VALUES(?,?,?)")
-                .bind(uuid::Uuid::new_v4().simple().to_string())
-                .bind(serde_json::to_string(&actor)?)
-                .bind(content.chars().take(1800).collect::<String>())
-                .execute(&mut *tx)
-                .await?;
+            crate::outbox::enqueue(&mut *tx, actor, &content).await?;
             sqlx::query("UPDATE management_jobs SET notify=0 WHERE id=?")
                 .bind(id)
                 .execute(&mut *tx)
