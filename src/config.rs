@@ -29,14 +29,29 @@ impl Config {
             discord_token: secret("DISCORD_TOKEN")?,
             anthropic_key: secret("ANTHROPIC_API_KEY")?,
             owners: crate::security::parse_owners(&secret("OWNER_IDS")?)?,
-            database_url: std::env::var("DATABASE_URL")
-                .unwrap_or_else(|_| "sqlite://data/botai.db".into()),
-            test_guild: std::env::var("TEST_GUILD_ID")
-                .ok()
-                .map(|v| v.parse())
-                .transpose()?,
+            database_url: optional("DATABASE_URL")
+                .unwrap_or_else(|| "sqlite://data/botai.db".into()),
+            test_guild: test_guild(optional("TEST_GUILD_ID"))?,
         })
     }
+}
+
+/// An optional setting; left empty in `.env`, it counts as unset.
+fn optional(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn test_guild(value: Option<String>) -> Result<Option<u64>> {
+    value
+        .map(|value| {
+            value.parse().ok().filter(|id| *id > 0).with_context(|| {
+                format!("TEST_GUILD_ID must be a Discord server ID, not {value:?}")
+            })
+        })
+        .transpose()
 }
 
 pub fn redact(text: &str, secrets: &[String]) -> String {
@@ -160,6 +175,18 @@ pub(crate) fn redact_webhooks(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_guild_id_is_optional_and_errors_name_the_variable() {
+        assert_eq!(test_guild(None).unwrap(), None);
+        assert_eq!(
+            test_guild(Some("123456789012345678".into())).unwrap(),
+            Some(123456789012345678)
+        );
+        for bad in ["abc", "0", "-5"] {
+            let error = test_guild(Some(bad.into())).unwrap_err().to_string();
+            assert!(error.contains("TEST_GUILD_ID"), "{error}");
+        }
+    }
     #[test]
     fn discord_tokens_are_redacted_without_their_surrounding_punctuation() {
         let token = format!("{}.{}.{}", "A".repeat(24), "B".repeat(6), "C".repeat(27));
