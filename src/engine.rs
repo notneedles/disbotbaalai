@@ -1124,7 +1124,7 @@ impl Engine {
                     }
                     WorkflowOperation::Save => {
                         self.save_workflow(
-                            actor,
+                            effective,
                             required(&args.name, "name")?,
                             required(&args.procedure, "procedure")?,
                         )

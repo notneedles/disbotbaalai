@@ -411,3 +411,36 @@ async fn owner_requested_pings_allow_only_the_real_requester() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_workflow_saved_from_a_dm_with_a_selected_server_can_be_deleted_there() {
+    let (engine, _, _) = setup(vec![]).await;
+    let dm = Actor {
+        guild: None,
+        ..owner()
+    };
+    engine.select_server(dm, 10).await.unwrap();
+    let effective = engine.effective_actor(dm).await;
+    let mut mutations = 0;
+    for operation in [
+        r#"{"operation":"save","name":"dm-work","procedure":"Do a server task"}"#,
+        r#"{"operation":"delete","name":"dm-work"}"#,
+    ] {
+        engine
+            .dispatch(dm, effective, 0, "workflow", operation, &mut mutations)
+            .await
+            .unwrap();
+    }
+    let workflows = engine
+        .dispatch(
+            dm,
+            effective,
+            0,
+            "workflow",
+            r#"{"operation":"list"}"#,
+            &mut mutations,
+        )
+        .await
+        .unwrap();
+    assert_eq!(workflows, json!([]));
+}
