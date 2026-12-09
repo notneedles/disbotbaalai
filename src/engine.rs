@@ -499,6 +499,8 @@ impl Engine {
                 .or_else(|| normalized.strip_prefix("statut tâche "))
                 .or_else(|| normalized.strip_prefix("statut tache "))
             {
+                // Accept "job status `abcd1234`?" as well as the bare ID.
+                let id = id.trim_matches(|c: char| !c.is_ascii_alphanumeric());
                 self.state
                     .lock()
                     .await
