@@ -444,3 +444,26 @@ async fn a_workflow_saved_from_a_dm_with_a_selected_server_can_be_deleted_there(
         .unwrap();
     assert_eq!(workflows, json!([]));
 }
+
+#[tokio::test]
+async fn job_status_shortcut_accepts_ids_wrapped_in_punctuation() {
+    let (engine, _, model) = setup(vec![]).await;
+    sqlx::query("INSERT INTO management_jobs(id,actor,guild_id,channel_id,name,status) VALUES('abcdef0123456789abcdef0123456789',?,'10','5','job','succeeded')")
+        .bind(serde_json::to_string(&owner()).unwrap())
+        .execute(&engine.store.pool)
+        .await
+        .unwrap();
+    for text in [
+        "job status abcdef01?",
+        "job status `abcdef01`",
+        "Job status ABCDEF01.",
+    ] {
+        let reply = engine.chat(owner(), text).await.unwrap();
+        assert!(
+            reply.text.starts_with("Management job abcdef01"),
+            "{text}: {}",
+            reply.text
+        );
+    }
+    assert!(model.requests.lock().await.is_empty());
+}
