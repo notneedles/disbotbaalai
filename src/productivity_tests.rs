@@ -1129,3 +1129,27 @@ async fn busy_management_jobs_queue_frozen_direct_requests_without_blocking_chat
     );
     assert_eq!(mock.writes.lock().await.len(), 2);
 }
+
+#[tokio::test]
+async fn a_former_owners_notification_fails_without_blocking_the_queue() {
+    let (store, api, _) = fixture().await;
+    let former = Actor { user: 2, ..actor() };
+    sqlx::query("INSERT INTO notification_outbox(id,actor,content,created_at) VALUES('stale',?,'old',unixepoch()-3600)")
+        .bind(serde_json::to_string(&former).unwrap())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    crate::outbox::enqueue(&store.pool, actor(), "current report")
+        .await
+        .unwrap();
+    crate::outbox::tick(&store, api.as_ref()).await.unwrap();
+    let writes = api.writes.lock().await;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].2.as_ref().unwrap()["content"], "current report");
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM notification_outbox WHERE id='stale'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+}

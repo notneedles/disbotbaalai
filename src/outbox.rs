@@ -71,9 +71,11 @@ pub async fn tick(store: &Store, api: &dyn DiscordApi) -> Result<()> {
     let rows=sqlx::query("SELECT id,actor,content FROM notification_outbox WHERE status='queued' ORDER BY created_at LIMIT 5").fetch_all(&store.pool).await?;
     for row in rows {
         let id: String = row.get("id");
-        let actor: Actor = serde_json::from_str(&row.get::<String, _>("actor"))?;
-        actor.require_owner()?;
+        // A row whose owner has since left OWNER_IDS is marked failed below,
+        // so it can't block the notifications queued after it.
         let result=async {
+            let actor: Actor = serde_json::from_str(&row.get::<String, _>("actor"))?;
+            actor.require_owner()?;
             validate_destination(api,actor).await?;
             let claim=sqlx::query("UPDATE notification_outbox SET status='attempting' WHERE id=? AND status='queued'").bind(&id).execute(&store.pool).await?;
             if claim.rows_affected()==0{return Ok(false)}
