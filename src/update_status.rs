@@ -26,33 +26,44 @@ fn input(text: &str) -> String {
 
 pub fn french(text: &str) -> bool {
     let text = input(text);
-    text.starts_with("c ")
-        || text.starts_with("c'est ")
-        || text.starts_with("cest ")
-        || [
-            "statut",
-            "mise a jour",
-            "avancement",
-            "corrige",
-            "repare",
-            "donne",
-            "relance",
-            "ou en est",
-            "tu as fini",
-            "t'as fini",
-            "apprends",
-            "ajoute",
-            "modifie",
-            "fais",
-            "mets",
-            "envoie",
-            "renomme",
-            "salon",
-            "serveur",
-            "peux",
-        ]
+    if text.starts_with("c ") || text.starts_with("c'est ") || text.starts_with("cest ") {
+        return true;
+    }
+    let padded = format!(" {text} ");
+    if ["mise a jour", "ou en est", "tu as fini", "t'as fini"]
         .iter()
-        .any(|word| text.contains(word))
+        .any(|phrase| padded.contains(&format!(" {phrase} ")))
+    {
+        return true;
+    }
+    // Whole words, or a word plus a common French ending ("corriger",
+    // "modifiez", "salons"), so English words that merely contain one of
+    // these ("prepare", "modified", "statute", "helmets") don't count.
+    const WORDS: [&str; 16] = [
+        "statut",
+        "avancement",
+        "corrige",
+        "repare",
+        "donne",
+        "relance",
+        "apprends",
+        "ajoute",
+        "modifie",
+        "fais",
+        "mets",
+        "envoie",
+        "renomme",
+        "salon",
+        "serveur",
+        "peux",
+    ];
+    const ENDINGS: [&str; 8] = ["", "s", "r", "z", "es", "er", "ez", "nt"];
+    text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        WORDS.iter().any(|stem| {
+            word.strip_prefix(stem)
+                .is_some_and(|ending| ENDINGS.contains(&ending))
+        })
+    })
 }
 
 /// Used only to decide whether to finish a status reply; never grants authority.
@@ -449,6 +460,28 @@ pub fn report(data: &Value, french: bool, all: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn french_matches_french_words_but_not_english_words_that_contain_them() {
+        for text in [
+            "donne le statut de la mise à jour",
+            "où en est la mise à jour ?",
+            "tu peux corriger le salon ?",
+            "C'est fini ?",
+            "modifiez les salons",
+            "répare le bot",
+        ] {
+            assert!(french(text), "{text}");
+        }
+        for text in [
+            "prepare the update",
+            "status of the modified help",
+            "read the statute",
+            "bring helmets",
+            "what is the update status?",
+        ] {
+            assert!(!french(text), "{text}");
+        }
+    }
     #[test]
     fn recognizes_status_questions_and_prefixes_without_swallowing_repair_requests() {
         for input in [
