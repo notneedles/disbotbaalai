@@ -1182,3 +1182,49 @@ async fn a_former_owners_finished_job_does_not_block_other_job_reports() {
         0
     );
 }
+
+#[tokio::test]
+async fn a_former_owners_rule_is_turned_off_without_blocking_other_rules() {
+    let (store, api, jobs) = fixture().await;
+    let rules = AutomationService::new(store.clone(), jobs, api.clone(), vec![]);
+    let when = poise::serenity_prelude::Timestamp::now().to_string();
+    let mut ids = Vec::new();
+    for name in ["Stale", "Current"] {
+        let saved = rules
+            .command(
+                actor(),
+                args(json!({"operation":"save","name":name,"kind":"reminder","content":name,"start_at":when})),
+            )
+            .await
+            .unwrap();
+        ids.push(saved["id"].as_str().unwrap().to_string());
+    }
+    sqlx::query("UPDATE automations SET actor=?,next_run=next_run-60 WHERE id=?")
+        .bind(serde_json::to_string(&Actor { user: 2, ..actor() }).unwrap())
+        .bind(&ids[0])
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    rules.tick().await.unwrap();
+    let reports: Vec<String> = sqlx::query_scalar("SELECT content FROM notification_outbox")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(reports, vec!["Current".to_string()]);
+    let enabled: bool = sqlx::query_scalar("SELECT enabled FROM automations WHERE id=?")
+        .bind(&ids[0])
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert!(!enabled);
+    assert!(
+        rules
+            .command(actor(), args(json!({"operation":"enable","id":ids[0]})))
+            .await
+            .is_err()
+    );
+    rules
+        .command(actor(), args(json!({"operation":"delete","id":ids[0]})))
+        .await
+        .unwrap();
+}
