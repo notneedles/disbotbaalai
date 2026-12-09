@@ -875,19 +875,9 @@ impl TicketService {
         let member = world
             .member(self.api.as_ref(), &actor.user.to_string())
             .await?;
-        let admin = world.guild["owner_id"].as_str() == Some(actor.user.to_string().as_str())
-            || world.roles.iter().any(|role| {
-                let Some(id) = role["id"].as_str() else {
-                    return false;
-                };
-                member["roles"]
-                    .as_array()
-                    .is_some_and(|roles| roles.iter().any(|role| role == id))
-                    && role["permissions"]
-                        .as_str()
-                        .and_then(|bits| bits.parse::<u64>().ok())
-                        .is_some_and(|bits| bits & ADMIN != 0)
-            });
+        // Includes the server owner and roles such as @everyone that every
+        // member holds without listing them.
+        let admin = world.is_owner(actor.user) || world.member_permissions(&member)? & ADMIN != 0;
         let staff = config.roles.iter().any(|role| {
             member["roles"].as_array().is_some_and(|roles| {
                 roles
