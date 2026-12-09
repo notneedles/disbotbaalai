@@ -95,8 +95,6 @@ impl AutomationService {
         if !matches!(args.operation, Operation::Save) {
             let id = crate::jobs::required(&args.id, "exact rule ID")?;
             let row=sqlx::query("SELECT actor,config,name,kind,enabled,next_run,interval_seconds FROM automations WHERE id=? AND guild_id=?").bind(id).bind(guild.to_string()).fetch_optional(&self.store.pool).await?.ok_or_else(||anyhow::anyhow!("Rule not found in this server"))?;
-            let saved_actor: Actor = serde_json::from_str(&row.get::<String, _>("actor"))?;
-            saved_actor.require_owner()?;
             match args.operation {
                 Operation::Delete => {
                     sqlx::query("DELETE FROM automations WHERE id=? AND guild_id=?")
@@ -107,6 +105,10 @@ impl AutomationService {
                 }
                 Operation::Enable | Operation::Disable => {
                     if matches!(args.operation, Operation::Enable) {
+                        // A rule runs as the owner who saved it. Any current
+                        // owner may show, disable or delete a rule, but only one
+                        // saved by a current owner can be turned back on.
+                        stored_actor(&row.get::<String, _>("actor"), guild)?;
                         let config: Config = serde_json::from_str(&row.get::<String, _>("config"))?;
                         let kind: Kind =
                             serde_json::from_value(json!(row.get::<String, _>("kind")))?;
@@ -248,13 +250,14 @@ impl AutomationService {
         let rows=sqlx::query("SELECT id,actor,config FROM automations WHERE guild_id=? AND kind='auto_role' AND enabled=1").bind(member.guild.to_string()).fetch_all(&self.store.pool).await?;
         for row in rows {
             let rule: String = row.get("id");
-            let actor: Actor = serde_json::from_str(&row.get::<String, _>("actor"))?;
-            actor.require_owner()?;
-            ensure!(
-                actor.guild == Some(member.guild),
-                "Auto-role scope mismatch"
-            );
             let occurrence = format!("{}:{}", member.user, member.joined_at);
+            let actor = match stored_actor(&row.get::<String, _>("actor"), member.guild) {
+                Ok(actor) => actor,
+                Err(error) => {
+                    self.disable_invalid(&rule, &occurrence, &error).await?;
+                    continue;
+                }
+            };
             let claim=sqlx::query("INSERT OR IGNORE INTO automation_runs(automation_id,occurrence,status) VALUES(?,?,'claiming')").bind(&rule).bind(&occurrence).execute(&self.store.pool).await?;
             if claim.rows_affected() == 0 {
                 continue;
@@ -281,22 +284,28 @@ impl AutomationService {
         for row in rows {
             let id: String = row.get("id");
             let guild = discord::parse_id(&row.get::<String, _>("guild_id"))?;
-            let mut actor: Actor = serde_json::from_str(&row.get::<String, _>("actor"))?;
-            actor.require_owner()?;
-            ensure!(
-                actor.guild == Some(guild),
-                "Stored rule authorization mismatch"
-            );
-            let config: Config = serde_json::from_str(&row.get::<String, _>("config"))?;
+            let due: i64 = row.get("next_run");
+            let stored = (|| {
+                let actor = stored_actor(&row.get::<String, _>("actor"), guild)?;
+                let config: Config = serde_json::from_str(&row.get::<String, _>("config"))?;
+                let kind: Kind = serde_json::from_value(json!(row.get::<String, _>("kind")))?;
+                Ok::<_, anyhow::Error>((actor, config, kind))
+            })();
+            // One invalid rule is turned off so it can't stop the rules after it.
+            let (mut actor, config, kind) = match stored {
+                Ok(stored) => stored,
+                Err(error) => {
+                    self.disable_invalid(&id, &due.to_string(), &error).await?;
+                    continue;
+                }
+            };
             actor.channel = config.channel;
-            let kind: Kind = serde_json::from_value(json!(row.get::<String, _>("kind")))?;
             // Native rule content is static data. Permission changes are rechecked by the outbox at send time.
             let text = match kind {
                 Kind::Reminder => config.content.clone(),
                 Kind::DailyDigest => Some(self.digest(guild).await?),
                 Kind::TicketAlert | Kind::AutoRole => None,
             };
-            let due: i64 = row.get("next_run");
             let interval: Option<i64> = row.get("interval_seconds");
             let next =
                 interval.map(|interval| due + ((now - due).max(0) / interval + 1) * interval);
@@ -337,6 +346,26 @@ impl AutomationService {
         }
         Ok(())
     }
+    async fn disable_invalid(
+        &self,
+        id: &str,
+        occurrence: &str,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let mut tx = self.store.pool.begin().await?;
+        sqlx::query("UPDATE automations SET enabled=0 WHERE id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT OR IGNORE INTO automation_runs(automation_id,occurrence,status,detail) VALUES(?,?,'failed',?)")
+            .bind(id)
+            .bind(occurrence)
+            .bind(format!("Rule turned off: {}", redact(&error.to_string(), &self.secrets)))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
     async fn digest(&self, guild: u64) -> Result<String> {
         let guild = guild.to_string();
         let joins:i64=sqlx::query_scalar("SELECT COUNT(*) FROM welcome_deliveries WHERE guild_id=? AND created_at>=unixepoch()-86400").bind(&guild).fetch_one(&self.store.pool).await?;
@@ -346,4 +375,15 @@ impl AutomationService {
             "Server {guild} — last 24 hours\nWelcome deliveries: {joins}\nOpen unresolved tickets: {tickets} ({unassigned} unassigned, {urgent} urgent)\nManagement jobs: {completed} completed, {attention} need attention\nAsk for ticket lists or job status for details. No AI call was used for this report."
         ))
     }
+}
+
+/// The owner a saved rule runs as, which must still be an owner of this server.
+fn stored_actor(json: &str, guild: u64) -> Result<Actor> {
+    let actor: Actor = serde_json::from_str(json)?;
+    actor.require_owner()?;
+    ensure!(
+        actor.guild == Some(guild),
+        "Stored rule authorization mismatch"
+    );
+    Ok(actor)
 }
