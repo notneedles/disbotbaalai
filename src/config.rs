@@ -73,7 +73,9 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
         .split_inclusive(char::is_whitespace)
         .map(|piece| {
             let word = piece.trim_end_matches(char::is_whitespace);
-            let candidate = word.trim_matches(['"', '\'', ',', ';', ')', '(']);
+            const WRAPPERS: [char; 6] = ['"', '\'', ',', ';', ')', '('];
+            let candidate = word.trim_matches(WRAPPERS);
+            let lead = word.len() - word.trim_start_matches(WRAPPERS).len();
             let parts: Vec<_> = candidate.split('.').collect();
             let discord_token = parts.len() == 3
                 && parts[0].len() >= 20
@@ -84,7 +86,12 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 });
             if discord_token {
-                format!("[REDACTED]{}", &piece[word.len()..])
+                // Keep the quotes, brackets and commas around the token.
+                format!(
+                    "{}[REDACTED]{}",
+                    &word[..lead],
+                    &piece[lead + candidate.len()..]
+                )
             } else {
                 piece.to_owned()
             }
@@ -153,6 +160,17 @@ pub(crate) fn redact_webhooks(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discord_tokens_are_redacted_without_their_surrounding_punctuation() {
+        let token = format!("{}.{}.{}", "A".repeat(24), "B".repeat(6), "C".repeat(27));
+        assert_eq!(
+            redact(&format!("token: \"{token}\", next"), &[]),
+            "token: \"[REDACTED]\", next"
+        );
+        assert_eq!(redact(&format!("({token})"), &[]), "([REDACTED])");
+        assert_eq!(redact(&format!("{token}\nok"), &[]), "[REDACTED]\nok");
+        assert_eq!(redact("not.a.token", &[]), "not.a.token");
+    }
     #[test]
     fn webhook_credentials_are_redacted_in_prose_markdown_and_json() {
         for domain in [
