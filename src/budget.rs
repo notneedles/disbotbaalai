@@ -96,8 +96,19 @@ impl Budget {
         else {
             return Ok(());
         };
-        let actor: Actor = serde_json::from_str(&actor)?;
-        actor.require_owner()?;
+        // The alert recipient can leave OWNER_IDS after alerts were enabled.
+        // Turn alerts off instead of failing, since this runs after every AI
+        // call and an error here would block replies to everyone.
+        let Some(actor) = serde_json::from_str::<Actor>(&actor)
+            .ok()
+            .filter(|actor| actor.is_owner())
+        else {
+            tracing::warn!("AI budget alert recipient is no longer an owner; alerts turned off");
+            sqlx::query("UPDATE ai_budget_settings SET report_actor=NULL WHERE id=1")
+                .execute(&self.store.pool)
+                .await?;
+            return Ok(());
+        };
         let mut tx = self.store.pool.begin().await?;
         let (month, limit): (String, i64) = sqlx::query_as(
             "SELECT strftime('%Y-%m','now'),limit_microusd FROM ai_budget_settings WHERE id=1",
@@ -203,7 +214,50 @@ fn cost(input: u64, cache_read: u64, cache_write: u64, output: u64) -> Result<i6
 
 #[cfg(test)]
 mod tests {
-    use super::cost;
+    use super::*;
+    use crate::security::OWNER_ID;
+
+    #[tokio::test]
+    async fn a_former_owner_as_alert_recipient_turns_alerts_off_instead_of_failing() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let budget = Budget::new(store.clone());
+        let former = Actor {
+            user: OWNER_ID + 1,
+            channel: 1,
+            guild: Some(2),
+        };
+        sqlx::query("UPDATE ai_budget_settings SET report_actor=? WHERE id=1")
+            .bind(serde_json::to_string(&former).unwrap())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let id = budget.reserve(1000).await.unwrap();
+        let usage = json!({"input_tokens":10,"output_tokens":10});
+        budget.finish(&id, Some(&usage), false).await.unwrap();
+        let actor: Option<String> =
+            sqlx::query_scalar("SELECT report_actor FROM ai_budget_settings WHERE id=1")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(actor, None);
+        let owner = Actor {
+            user: OWNER_ID,
+            ..former
+        };
+        budget
+            .configure(
+                owner,
+                BudgetArgs {
+                    monthly_limit_usd: None,
+                    alerts_here: None,
+                    reconcile_id: None,
+                    charged_microusd: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn rate_card_follows_the_whole_prompt_length() {
         assert_eq!(cost(1000, 0, 0, 2000).unwrap(), 1100);
