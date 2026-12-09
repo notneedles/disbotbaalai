@@ -76,7 +76,12 @@ pub async fn capture(
         let parts: Vec<_> = op.path.trim_matches('/').split('/').collect();
         if parts.len() == 2 && parts[0] == "channels" && op.method == "PATCH" {
             let id = discord::parse_id(parts[1])?;
-            let current = world.channel(id)?;
+            // Threads are not in the server's channel list and are not
+            // snapshotted. A missing ordinary channel was already rejected by
+            // the step's permission guards in `validated_world`.
+            let Ok(current) = world.channel(id) else {
+                continue;
+            };
             let body = op.body.as_ref().unwrap_or(&Value::Null);
             if matches!(current["type"].as_u64(), Some(10..=12)) {
                 continue;
