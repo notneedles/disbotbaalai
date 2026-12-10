@@ -243,6 +243,65 @@ async fn a_request_the_server_never_answers_within_the_budget_stays_uncertain() 
     assert_eq!(task.await.unwrap().len(), 1);
 }
 #[tokio::test]
+async fn a_request_refused_before_sending_reports_that_nothing_was_applied() {
+    let not_ready = DiscordRest::with_endpoint(
+        "fixture-token".into(),
+        "http://127.0.0.1:9",
+        Duration::from_secs(2),
+        Duration::ZERO,
+    )
+    .unwrap()
+    .call(Method::DELETE, "/channels/50/messages/70", None)
+    .await
+    .unwrap_err();
+    assert!(not_ready.downcast_ref::<DiscordNotSent>().is_some());
+    assert_eq!(not_ready.to_string(), "Discord connection is not ready.");
+
+    let mut exhausted = Response::empty();
+    exhausted.headers = vec![
+        ("X-RateLimit-Remaining".into(), "0".into()),
+        ("X-RateLimit-Reset-After".into(), "120".into()),
+    ];
+    let (endpoint, task) = server(vec![exhausted]).await;
+    let client = client(&endpoint);
+    client.call(Method::DELETE, "/first", None).await.unwrap();
+    let too_long = client
+        .call(Method::DELETE, "/second", None)
+        .await
+        .unwrap_err();
+    assert!(too_long.downcast_ref::<DiscordNotSent>().is_some());
+    assert!(too_long.to_string().contains("No request was sent"));
+    assert_eq!(task.await.unwrap().len(), 1);
+}
+#[tokio::test]
+async fn requests_rejected_only_with_429_report_that_nothing_was_applied() {
+    let three = (0..3)
+        .map(|_| Response::json(429, json!({"retry_after":0.0})))
+        .collect();
+    let cases: [(Vec<Response>, &str); 3] = [
+        (three, "after three attempts"),
+        (
+            vec![Response::json(429, json!({}))],
+            "without a valid retry delay",
+        ),
+        (
+            vec![Response::json(429, json!({"retry_after":3600}))],
+            "seconds of cooldown",
+        ),
+    ];
+    for (responses, message) in cases {
+        let attempts = responses.len();
+        let (endpoint, task) = server(responses).await;
+        let error = client(&endpoint)
+            .call(Method::DELETE, "/channels/50/messages/70", None)
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<DiscordNotSent>().is_some(), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(task.await.unwrap().len(), attempts);
+    }
+}
+#[tokio::test]
 async fn invalid_or_excessive_retry_delays_do_not_cause_early_retry_or_long_sleep() {
     for value in [
         json!({"retry_after":-1}),
