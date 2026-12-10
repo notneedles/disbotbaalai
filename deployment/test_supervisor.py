@@ -39,26 +39,36 @@ class SupervisorTests(unittest.TestCase):
         self.ledger = self.root / 'notifications.json'
         self.job_id = 'a' * 32
 
-    def run_supervisor(self, loops=20, acknowledge=False, send_error=False, active=False):
+    def activate(self, job_id):
+        updater.atomic_json(self.updates/'active.json', {'seed':updater.digest(self.seed), 'job_id':job_id, 'binary':'releases/'+job_id+'/botai'})
+
+    def run_supervisor(self, loops=20, acknowledge=False, send_error=False, active=False, never_ready=(), stop_while_waiting=False, on_loop=None, on_post=None):
         if active:
-            updater.atomic_json(self.updates/'active.json', {'seed':updater.digest(self.seed), 'job_id':self.job_id, 'binary':'releases/'+self.job_id+'/botai'})
+            self.activate(self.job_id)
         handlers = {}
         starts = []
         elapsed = [0]
         iterations = [0]
         def start(command, **_):
             starts.append(command[0])
-            self.ready.write_text('ready')
+            if not any(str(command[0]).endswith('/releases/'+job_id+'/botai') for job_id in never_ready):
+                self.ready.write_text('ready')
             return Child()
         def pause(seconds):
             elapsed[0] += seconds
+            if seconds == 0.5 and stop_while_waiting:
+                handlers[signal.SIGTERM](None, None)
             if seconds == 1:
                 iterations[0] += 1
+                if on_loop:
+                    on_loop(iterations[0])
                 if iterations[0] >= loops:
                     handlers[signal.SIGTERM](None, None)
-        def post(*_, **__):
+        def post(endpoint, token, path, body):
             if not acknowledge:
                 raise OSError('temporary updater outage')
+            if on_post:
+                on_post(path, body)
             return {}
         def send(*_, **__):
             if send_error:
@@ -78,6 +88,27 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(len(starts),2)
         self.assertTrue(str(starts[1]).endswith('/releases/'+self.job_id+'/botai'))
         self.assertGreater(ack,4)
+
+    def test_shutdown_during_readiness_wait_does_not_roll_back_or_restart(self):
+        starts, _, ack = self.run_supervisor(active=True, acknowledge=True, never_ready=[self.job_id], stop_while_waiting=True)
+        self.assertEqual(len(starts),2)
+        self.assertTrue(str(starts[1]).endswith('/releases/'+self.job_id+'/botai'))
+        self.assertEqual(ack,0)
+
+    def test_rollback_does_not_restart_the_previous_job_again(self):
+        candidate = 'b' * 32
+        outcomes = []
+        def on_loop(iteration):
+            if iteration == 3:
+                self.activate(candidate)
+        def on_post(path, body):
+            if path.startswith('/outcome/'):
+                outcomes.append((path[9:], body['ready']))
+                if path[9:] == candidate and not body['ready']:
+                    self.activate(self.job_id)
+        starts, _, _ = self.run_supervisor(active=True, acknowledge=True, loops=10, never_ready=[candidate], on_loop=on_loop, on_post=on_post)
+        self.assertEqual([Path(start).parent.name for start in starts],['bin',self.job_id,candidate,self.job_id])
+        self.assertEqual(outcomes,[(self.job_id,True),(candidate,False)])
 
     def test_notification_post_is_not_repeated_when_worker_ack_fails(self):
         self.notification_job()
