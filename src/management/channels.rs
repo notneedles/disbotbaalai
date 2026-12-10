@@ -140,6 +140,10 @@ pub(super) async fn prepare(
         Action::SyncPermissions { channel } => {
             let channel = w.channel_id(&channel)?;
             let source = w.channel(channel)?;
+            ensure!(
+                !source["parent_id"].is_null(),
+                "This channel has no category to sync with."
+            );
             let parent = snowflake(source, "parent_id")?;
             ensure!(
                 w.channel(parent)?["type"] == 4,
