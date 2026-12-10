@@ -139,7 +139,7 @@ impl Count {
         }
     }
 }
-fn escape_username(username: &str) -> String {
+pub(crate) fn escape_username(username: &str) -> String {
     username
         .chars()
         .flat_map(|c| {
