@@ -703,7 +703,10 @@ pub(crate) async fn build(
             nickname,
         } => {
             if let Some(ref reason) = reason {
-                ensure!(reason.len() <= 512, "Reason must be at most 512 bytes.");
+                ensure!(
+                    reason.encode_utf16().count() <= 512,
+                    "Reason must be at most 512 Discord characters."
+                );
             }
             let member = if matches!(operation, Moderation::Unban) {
                 discord::parse_id(&member_target(actor, world.bot, &member))?
@@ -986,8 +989,8 @@ pub(crate) async fn build(
             }
             if let Some(description) = description {
                 ensure!(
-                    description.len() <= 120,
-                    "Description must be at most 120 bytes."
+                    description.encode_utf16().count() <= 120,
+                    "Description must be at most 120 Discord characters."
                 );
                 body["description"] = json!(description);
             }
