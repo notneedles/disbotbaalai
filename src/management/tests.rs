@@ -274,6 +274,58 @@ async fn voice_operations_use_channel_permissions_and_do_not_apply_nickname_hier
     );
 }
 #[tokio::test]
+async fn voice_actions_report_a_disconnected_member_and_fetch_the_member_only_for_its_guard() {
+    let api = api().await;
+    api.inner
+        .permissions
+        .store(VIEW | CONNECT | MUTE | DEAFEN | MOVE, Ordering::Relaxed);
+    let member_reads = || async {
+        api.inner
+            .get_paths
+            .lock()
+            .await
+            .iter()
+            .filter(|path| *path == "/guilds/10/members/2")
+            .count()
+    };
+
+    // A connected member still prepares, reading the member once to resolve
+    // it and once for its existence guard, but not again for its voice state.
+    assert!(
+        prepare_json(
+            &api,
+            json!({"action":"voice_mute","member":"2","mute":true})
+        )
+        .await
+        .is_ok()
+    );
+    assert_eq!(member_reads().await, 2);
+
+    // Discord answers 404 Unknown Voice State for a member who is not in voice.
+    api.responses
+        .lock()
+        .await
+        .remove("GET /guilds/10/voice-states/2");
+    api.inner.get_errors.lock().await.insert(
+        "/guilds/10/voice-states/2".into(),
+        crate::discord::DiscordHttpError::new(
+            404,
+            Method::GET,
+            "/guilds/10/voice-states/2",
+            &json!({"code":10065,"message":"Unknown Voice State"}),
+            &[],
+        ),
+    );
+    for action in [
+        json!({"action":"voice_mute","member":"2","mute":true}),
+        json!({"action":"voice_deafen","member":"2","deaf":true}),
+        json!({"action":"voice_move","member":"2","channel":"94"}),
+    ] {
+        let error = prepare_json(&api, action).await.unwrap_err().to_string();
+        assert_eq!(error, "The member is not currently connected to voice.");
+    }
+}
+#[tokio::test]
 async fn stage_self_suppression_and_voice_status_follow_their_specific_permission_rules() {
     let api = api().await;
     api.responses

@@ -395,14 +395,26 @@ pub(crate) async fn thread(w: &World, api: &dyn DiscordApi, id: u64) -> Result<V
     Ok(data)
 }
 pub(crate) async fn voice(w: &World, api: &dyn DiscordApi, member: u64) -> Result<Value> {
-    w.member(api, &member.to_string()).await?;
-    let value = api
+    const NOT_CONNECTED: &str = "The member is not currently connected to voice.";
+    let value = match api
         .call(
             Method::GET,
             &format!("/guilds/{}/voice-states/{member}", w.id),
             None,
         )
-        .await?;
+        .await
+    {
+        Ok(value) => value,
+        // Discord answers 404 Unknown Voice State (10065) for members not in voice.
+        Err(error)
+            if error
+                .downcast_ref::<discord::DiscordHttpError>()
+                .is_some_and(|error| error.status == 404 && error.code == Some(10065)) =>
+        {
+            bail!(NOT_CONNECTED)
+        }
+        Err(error) => return Err(error),
+    };
     ensure!(
         value["user_id"].as_str() == Some(member.to_string().as_str()),
         "Voice state belongs to another member."
@@ -413,8 +425,7 @@ pub(crate) async fn voice(w: &World, api: &dyn DiscordApi, member: u64) -> Resul
             "Voice state belongs to another server."
         );
     }
-    let channel = snowflake(&value, "channel_id")
-        .map_err(|_| anyhow::anyhow!("The member is not currently connected to voice."))?;
+    let channel = snowflake(&value, "channel_id").map_err(|_| anyhow::anyhow!(NOT_CONNECTED))?;
     ensure!(
         matches!(w.channel(channel)?["type"].as_u64(), Some(2 | 13)),
         "Voice state is not in a server voice/Stage channel."
