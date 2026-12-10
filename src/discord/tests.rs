@@ -274,3 +274,49 @@ async fn a_rate_limited_purge_resumes_at_the_rejected_message_without_replaying_
         ]
     );
 }
+
+/// Guild 10 where the bot (99) holds `everyone` server-wide plus, when
+/// `admin`, a role 20 with Administrator; channel 50 carries `overwrites`
+/// and thread 60 lives under it.
+fn world(everyone: u64, admin: bool, overwrites: Value) -> World {
+    World {
+        id: 10,
+        guild: json!({"id":"10","owner_id":"1"}),
+        roles: vec![
+            json!({"id":"10","permissions":everyone.to_string()}),
+            json!({"id":"20","permissions":ADMIN.to_string()}),
+        ],
+        channels: vec![
+            json!({"id":"50","type":0,"permission_overwrites":overwrites}),
+            json!({"id":"60","type":11,"parent_id":"50","thread_metadata":{"locked":false}}),
+        ],
+        me: json!({"user":{"id":"99"},"roles":if admin { vec!["20"] } else { vec![] }}),
+        bot: 99,
+    }
+}
+fn deny_everyone(deny: u64) -> Value {
+    json!([{"id":"10","type":0,"allow":"0","deny":deny.to_string()}])
+}
+const MEMBER: u64 = VIEW | SEND | EMBED_LINKS | ATTACH_FILES | MANAGE_CHANNELS | HISTORY;
+#[test]
+fn a_channel_the_bot_cannot_view_grants_it_nothing() {
+    let world = world(MEMBER, false, deny_everyone(VIEW));
+    assert_eq!(world.permissions(Some(50)).unwrap(), 0);
+    assert!(world.require(Some(50), MANAGE_CHANNELS).is_err());
+    assert_eq!(world.permissions(None).unwrap(), MEMBER);
+}
+#[test]
+fn denying_send_messages_also_denies_embeds_and_attachments_but_not_reading() {
+    let world = world(MEMBER | (1 << 38), false, deny_everyone(SEND));
+    let bits = world.permissions(Some(50)).unwrap();
+    assert_eq!(bits & (SEND | EMBED_LINKS | ATTACH_FILES), 0);
+    assert_eq!(bits & (VIEW | HISTORY), VIEW | HISTORY);
+    // Threads send under Send Messages in Threads, so embeds stay usable.
+    let thread = world.permissions(Some(60)).unwrap();
+    assert_eq!(thread & (SEND | EMBED_LINKS), SEND | EMBED_LINKS);
+}
+#[test]
+fn administrators_keep_every_permission_in_hidden_channels() {
+    let world = world(0, true, deny_everyone(VIEW | SEND));
+    assert_eq!(world.permissions(Some(50)).unwrap(), u64::MAX);
+}

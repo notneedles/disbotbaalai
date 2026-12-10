@@ -310,7 +310,10 @@ pub const MANAGE_GUILD: u64 = 1 << 5;
 pub const MANAGE_ROLES: u64 = 1 << 28;
 pub const VIEW: u64 = 1 << 10;
 pub const SEND: u64 = 1 << 11;
+pub const SEND_TTS_MESSAGES: u64 = 1 << 12;
 pub const EMBED_LINKS: u64 = 1 << 14;
+pub const ATTACH_FILES: u64 = 1 << 15;
+pub const MENTION_EVERYONE: u64 = 1 << 17;
 pub const HISTORY: u64 = 1 << 16;
 pub const MANAGE_MESSAGES: u64 = 1 << 13;
 pub const CHANGE_NICKNAME: u64 = 1 << 26;
@@ -374,7 +377,23 @@ impl World {
     pub fn is_owner(&self, user: u64) -> bool {
         self.guild["owner_id"].as_str() == Some(user.to_string().as_str())
     }
+    /// The bot's permissions, in `channel` when given. In a channel Discord
+    /// also applies its implicit rules: without View Channel nothing else
+    /// works, and without Send Messages neither do the bits that only make
+    /// sense on a sent message. Administrators and the owner are exempt.
     pub fn permissions(&self, channel: Option<u64>) -> Result<u64> {
+        let permissions = self.explicit_permissions(channel)?;
+        Ok(if channel.is_none() || permissions == u64::MAX {
+            permissions
+        } else if permissions & VIEW == 0 {
+            0
+        } else if permissions & SEND == 0 {
+            permissions & !(MENTION_EVERYONE | SEND_TTS_MESSAGES | ATTACH_FILES | EMBED_LINKS)
+        } else {
+            permissions
+        })
+    }
+    fn explicit_permissions(&self, channel: Option<u64>) -> Result<u64> {
         if let Some(id) = channel
             && let Ok(thread) = self.channel(id)
             && matches!(thread["type"].as_u64(), Some(10..=12))
@@ -384,7 +403,7 @@ impl World {
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("Thread has no parent"))?,
             )?;
-            let mut bits = self.permissions(Some(parent))?;
+            let mut bits = self.explicit_permissions(Some(parent))?;
             if bits & (1 << 38) != 0
                 && (thread["thread_metadata"]["locked"] != true || bits & (1 << 34) != 0)
             {
