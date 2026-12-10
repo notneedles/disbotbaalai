@@ -516,6 +516,7 @@ pub(super) async fn prepare(
                     method: "PATCH".into(),
                     path: format!("/channels/{id}"),
                     body: Some(json!({"archived":true})),
+                    reason: None,
                 });
             }
         }

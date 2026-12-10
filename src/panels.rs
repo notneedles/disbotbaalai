@@ -317,6 +317,7 @@ pub async fn prepare(
                 format!("/channels/{channel}/messages")
             },
             body: Some(body),
+            reason: None,
         }],
         summary: format!(
             "{} Components V2 panel in channel {channel}",

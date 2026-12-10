@@ -247,6 +247,7 @@ async fn a_rate_limited_purge_resumes_at_the_rejected_message_without_replaying_
                 method: "DELETE".into(),
                 path: format!("/channels/50/messages/{id}"),
                 body: None,
+                reason: None,
             })
             .collect(),
         guards: vec![],

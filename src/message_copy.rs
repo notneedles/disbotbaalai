@@ -239,6 +239,7 @@ pub async fn prepare(
             method: "POST".into(),
             path: format!("/channels/{destination}/messages"),
             body: Some(body),
+            reason: None,
         }],
         guards: vec![
             Guard::Permission(Some(source), VIEW | HISTORY),

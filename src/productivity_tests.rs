@@ -920,6 +920,34 @@ async fn bans_can_target_departed_users_but_permission_errors_are_not_absence() 
     assert!(p.validate(actor(), api.as_ref()).await.is_err());
     assert!(api.writes.lock().await.is_empty());
 }
+#[tokio::test]
+async fn owner_moderation_sends_its_reason_to_the_audit_log() {
+    let (_, api, jobs) = fixture().await;
+    let kick = |reason: Value| {
+        let mut action = json!({"action":"moderate","operation":"kick","member":"2"});
+        action["reason"] = reason;
+        crate::tools::prepare(actor(), api.as_ref(), args(action))
+    };
+    let p = kick(json!("spam links")).await.unwrap();
+    jobs.execute_prepared(actor(), vec![p.clone()])
+        .await
+        .unwrap();
+    crate::tools::execute_operations(&p, api.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(*api.reasons.lock().await, vec!["spam links", "spam links"]);
+    let p = kick(Value::Null).await.unwrap();
+    jobs.execute_prepared(actor(), vec![p]).await.unwrap();
+    assert_eq!(api.reasons.lock().await.len(), 2);
+    assert_eq!(api.writes.lock().await.len(), 3);
+}
+#[test]
+fn operations_saved_before_audit_reasons_still_load() {
+    let saved = r#"{"method":"DELETE","path":"/guilds/10/members/2","body":null}"#;
+    let operation: crate::tools::Operation = serde_json::from_str(saved).unwrap();
+    assert_eq!(operation.reason, None);
+    assert_eq!(serde_json::to_string(&operation).unwrap(), saved);
+}
 
 #[tokio::test]
 async fn feature_state_and_queued_work_survive_reopening_the_database() {

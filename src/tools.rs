@@ -188,6 +188,22 @@ pub struct Operation {
     pub method: String,
     pub path: String,
     pub body: Option<Value>,
+    /// Shown in the server's audit log. Absent in operations saved before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+impl Operation {
+    /// Sends this operation to Discord, with its audit-log reason when it has one.
+    pub async fn send(&self, api: &dyn DiscordApi) -> Result<Value> {
+        let method = Method::from_bytes(self.method.as_bytes())?;
+        match &self.reason {
+            Some(reason) => {
+                api.call_with_reason(method, &self.path, self.body.clone(), reason)
+                    .await
+            }
+            None => api.call(method, &self.path, self.body.clone()).await,
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Guard {
@@ -786,6 +802,9 @@ pub(crate) async fn build(
                 ));
             }
             push(&mut p, method, path, body);
+            if let Some(last) = p.operations.last_mut() {
+                last.reason.clone_from(&reason);
+            }
 
             p.summary = format!(
                 "{operation:?} member {member}; reason: {}",
@@ -1098,6 +1117,7 @@ fn push(p: &mut Prepared, method: Method, path: String, body: Option<Value>) {
         method: method.to_string(),
         path,
         body,
+        reason: None,
     });
 }
 fn decimal(value: &str) -> Result<u64> {
@@ -1261,14 +1281,7 @@ pub fn server_tool() -> Value {
 pub async fn execute_operations(p: &Prepared, api: &dyn DiscordApi) -> Result<Vec<Value>> {
     let mut results = Vec::new();
     for operation in &p.operations {
-        match api
-            .call(
-                Method::from_bytes(operation.method.as_bytes())?,
-                &operation.path,
-                operation.body.clone(),
-            )
-            .await
-        {
+        match operation.send(api).await {
             Ok(mut result) => {
                 discord::sanitize_data(&mut result);
                 results.push(result);
