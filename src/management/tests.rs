@@ -202,6 +202,18 @@ async fn lock_and_permission_sync_refuse_stale_overwrites_instead_of_clobbering_
     assert!(api.inner.writes.lock().await.is_empty());
 }
 #[tokio::test]
+async fn permission_sync_without_category_explains_missing_category() {
+    let api = api().await;
+    let error = prepare_json(&api, json!({"action":"sync_permissions","channel":"50"}))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "This channel has no category to sync with."
+    );
+}
+#[tokio::test]
 async fn cloning_copies_supported_settings_without_messages_and_resolves_parent() {
     let api = api().await;
     api.inner.channels.lock().await[0]["topic"] = json!("Project updates");
