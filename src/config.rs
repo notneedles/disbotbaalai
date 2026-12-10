@@ -84,34 +84,41 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
         }
     }
     // Also prevent accidentally teaching/storing common credential formats.
-    output
-        .split_inclusive(char::is_whitespace)
-        .map(|piece| {
-            let word = piece.trim_end_matches(char::is_whitespace);
-            const WRAPPERS: [char; 6] = ['"', '\'', ',', ';', ')', '('];
-            let candidate = word.trim_matches(WRAPPERS);
-            let lead = word.len() - word.trim_start_matches(WRAPPERS).len();
-            let parts: Vec<_> = candidate.split('.').collect();
-            let discord_token = parts.len() == 3
-                && parts[0].len() >= 20
-                && parts[1].len() == 6
-                && parts[2].len() >= 20
-                && parts.iter().all(|part| {
-                    part.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                });
-            if discord_token {
-                // Keep the quotes, brackets and commas around the token.
-                format!(
-                    "{}[REDACTED]{}",
-                    &word[..lead],
-                    &piece[lead + candidate.len()..]
-                )
-            } else {
-                piece.to_owned()
-            }
-        })
-        .collect()
+    // Check every run of token characters, so a token inside backticks, JSON,
+    // `NAME=token` or brackets is found and only the token itself is replaced.
+    let is_token_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
+    let mut redacted = String::with_capacity(output.len());
+    let mut rest = output.as_str();
+    while let Some(start) = rest.bytes().position(is_token_char) {
+        let end = start
+            + rest[start..]
+                .bytes()
+                .take_while(|&c| is_token_char(c))
+                .count();
+        // Dots at either end (such as a sentence's full stop) stay outside the token.
+        let run = &rest[start..end];
+        let candidate = run.trim_matches('.');
+        let lead = start + (run.len() - run.trim_start_matches('.').len());
+        let parts: Vec<_> = candidate.split('.').collect();
+        let discord_token = parts.len() == 3
+            && parts[0].len() >= 20
+            && parts[1].len() == 6
+            && parts[2].len() >= 20
+            && parts.iter().all(|part| {
+                part.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            });
+        redacted.push_str(&rest[..lead]);
+        redacted.push_str(if discord_token {
+            "[REDACTED]"
+        } else {
+            candidate
+        });
+        redacted.push_str(&rest[lead + candidate.len()..end]);
+        rest = &rest[end..];
+    }
+    redacted.push_str(rest);
+    redacted
 }
 
 /// Redact string values without damaging the structure or escaping of JSON journals.
@@ -197,6 +204,29 @@ mod tests {
         assert_eq!(redact(&format!("({token})"), &[]), "([REDACTED])");
         assert_eq!(redact(&format!("{token}\nok"), &[]), "[REDACTED]\nok");
         assert_eq!(redact("not.a.token", &[]), "not.a.token");
+    }
+    #[test]
+    fn discord_tokens_inside_code_json_assignments_and_brackets_are_redacted() {
+        let token = format!("{}.{}.{}", "A".repeat(24), "B".repeat(6), "C".repeat(27));
+        for (text, expected) in [
+            (format!("`{token}`"), "`[REDACTED]`"),
+            (
+                format!("{{\"token\":\"{token}\"}}"),
+                "{\"token\":\"[REDACTED]\"}",
+            ),
+            (format!("DISCORD_TOKEN={token}"), "DISCORD_TOKEN=[REDACTED]"),
+            (format!("<{token}>"), "<[REDACTED]>"),
+            (format!("[{token}]"), "[[REDACTED]]"),
+            (format!("my token is {token}."), "my token is [REDACTED]."),
+        ] {
+            assert_eq!(redact(&text, &[]), expected);
+        }
+    }
+    #[test]
+    fn ordinary_dotted_text_is_not_redacted() {
+        let text = "v1.2.3 see https://docs.example.com/a.b.c, config.example.toml, \
+                    id 123456789012345678, `x=a.b.c` [readme.md] <1.0.0>";
+        assert_eq!(redact(text, &[]), text);
     }
     #[test]
     fn webhook_credentials_are_redacted_in_prose_markdown_and_json() {
