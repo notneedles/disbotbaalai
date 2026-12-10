@@ -477,6 +477,40 @@ async fn unknown_jobs_cannot_be_replayed_even_after_restart() {
     assert_eq!(api.writes.lock().await.len(), 1);
 }
 #[tokio::test]
+async fn cancelling_a_finished_or_unknown_job_reports_an_error() {
+    let (store, _api, jobs) = fixture().await;
+    let send = || {
+        vec![step(
+            "send",
+            json!({"action":"send_message","channel":"50","content":"hi"}),
+        )]
+    };
+    let cancel = |id: &str| args(json!({"operation":"cancel","id":id}));
+    let r = jobs
+        .submit(actor(), "Pending", send(), Default::default())
+        .await
+        .unwrap();
+    let pending = r["job_id"].as_str().unwrap();
+    jobs.command(actor(), cancel(pending)).await.unwrap();
+    assert_eq!(job_status(&store, pending).await, "cancelled");
+    let again = jobs.command(actor(), cancel(pending)).await.unwrap_err();
+    assert!(again.to_string().contains("already cancelled"), "{again}");
+    let r = jobs
+        .submit(actor(), "Done", send(), Default::default())
+        .await
+        .unwrap();
+    let done = r["job_id"].as_str().unwrap();
+    jobs.tick().await.unwrap();
+    assert_eq!(job_status(&store, done).await, "succeeded");
+    let finished = jobs.command(actor(), cancel(done)).await.unwrap_err();
+    assert!(
+        finished.to_string().contains("already succeeded"),
+        "{finished}"
+    );
+    assert_eq!(job_status(&store, done).await, "succeeded");
+    assert!(jobs.command(actor(), cancel("deadbeef")).await.is_err());
+}
+#[tokio::test]
 async fn interrupted_writes_become_unknown_and_permissions_are_rechecked_at_run_time() {
     let (store, api, jobs) = fixture().await;
     let r = jobs

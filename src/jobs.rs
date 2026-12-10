@@ -768,7 +768,17 @@ impl JobService {
                 let id = &ids[0];
                 match operation {
                     JobOperation::Cancel => {
-                        sqlx::query("UPDATE management_jobs SET status=CASE WHEN status='running' THEN 'cancel_requested' ELSE 'cancelled' END WHERE id=? AND status IN ('queued','running','paused','failed')").bind(id).execute(&self.store.pool).await?;
+                        let changed=sqlx::query("UPDATE management_jobs SET status=CASE WHEN status='running' THEN 'cancel_requested' ELSE 'cancelled' END WHERE id=? AND status IN ('queued','running','paused','failed')").bind(id).execute(&self.store.pool).await?;
+                        if changed.rows_affected() == 0 {
+                            let status: String =
+                                sqlx::query_scalar("SELECT status FROM management_jobs WHERE id=?")
+                                    .bind(id)
+                                    .fetch_one(&self.store.pool)
+                                    .await?;
+                            bail!(
+                                "Job was not cancelled because its status is already {status}. Only queued, running, paused or failed jobs can be cancelled."
+                            );
+                        }
                     }
                     JobOperation::Resume => {
                         let changed=sqlx::query("UPDATE management_jobs SET status='queued',detail=NULL,notify=1 WHERE id=? AND status IN ('failed','paused') AND NOT EXISTS(SELECT 1 FROM management_operations WHERE job_id=? AND status IN ('unknown','attempting'))").bind(id).bind(id).execute(&self.store.pool).await?;
