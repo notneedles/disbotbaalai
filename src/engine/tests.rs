@@ -859,6 +859,21 @@ async fn screenshot_invalid_discriminator_is_repaired_before_discord_execution()
 }
 
 #[tokio::test]
+async fn oversized_batch_is_repaired_before_discord_execution() {
+    let oversized = actions((0..26).map(|i| create(&format!("c{i}"))).collect());
+    let (engine, api, model) = setup(vec![oversized, actions(vec![create("one")])]).await;
+    let reply = engine.chat(owner(), "Create channels").await.unwrap();
+    assert_eq!(reply.text, "Done.");
+    assert_eq!(api.writes.lock().await.len(), 1);
+    let requests = model.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    let correction = requests[1].0.iter().find(|m| m["role"] == "tool").unwrap();
+    let data: Value = serde_json::from_str(correction["content"].as_str().unwrap()).unwrap();
+    assert_eq!(data["error_type"], "invalid_tool_arguments");
+    assert_eq!(data["applied"], false);
+}
+
+#[tokio::test]
 async fn malformed_arguments_have_a_bounded_user_friendly_failure() {
     let bad = actions(vec![json!({"action":"server_actions"})]);
     let (engine, api, model) = setup(vec![bad.clone(), bad.clone(), bad]).await;
