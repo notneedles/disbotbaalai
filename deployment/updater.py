@@ -711,17 +711,22 @@ def supervise(updates, seed):
                 if not JOB_ID.fullmatch(job_id) or desired.get("binary") != "releases/"+job_id+"/botai":
                     raise ValueError("Invalid activation manifest")
                 candidate = updates / desired["binary"]
+                previous = current
                 stop_child()
                 child, launched = launch_candidate(start,candidate,last_good,lambda:report(job_id,False))
                 if not launched:
                     rejected.add(job_id)
                     pending_ack = (job_id, False)
-                    current = None
+                    current = previous
                     continue
                 deadline = time.monotonic()+90
                 while not stopped and child.poll() is None and not ready_file.exists() and time.monotonic()<deadline:
                     time.sleep(0.5)
-                if not stopped and child.poll() is None and ready_file.exists():
+                if stopped:
+                    # Shutdown is not a failed activation: active.json still names
+                    # this job, so the next start retries it.
+                    break
+                if child.poll() is None and ready_file.exists():
                     current = job_id
                     last_good = candidate
                     if not report(job_id,True):
@@ -731,7 +736,7 @@ def supervise(updates, seed):
                     rejected.add(job_id)
                     if not report(job_id,False): pending_ack = (job_id, False)
                     child = start(last_good)
-                    current = desired.get("previous_job")
+                    current = previous
             if pending_ack and time.monotonic() >= next_ack:
                 next_ack = time.monotonic() + 15
                 if report(*pending_ack): pending_ack = None
