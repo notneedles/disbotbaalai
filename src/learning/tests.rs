@@ -205,6 +205,29 @@ async fn uncertain_submissions_are_never_automatically_replayed() {
 }
 
 #[tokio::test]
+async fn another_owners_build_in_flight_makes_learning_busy_instead_of_not_found() {
+    let (learner, code) = learner(vec![source(), edit("current-hash")], false).await;
+    sqlx::query("INSERT INTO capability_jobs(id,requester,channel_id,goal,status) VALUES('other','200000000000000002','5','add polls','building')")
+        .execute(&learner.store.pool)
+        .await
+        .unwrap();
+    let output = learner
+        .learn(
+            owner(),
+            LearnCapability {
+                goal: "add reactions".into(),
+            },
+            "",
+            manifest(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output["busy"], true);
+    assert_eq!(output["existing_job"]["id"], "other");
+    assert_eq!(code.submissions.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn existing_typed_tools_are_used_instead_of_rebuilding_or_inventing_them() {
     let (learner, code) = learner(
         vec![tool("already_available", json!({"tool":"ticket_panel"}))],
