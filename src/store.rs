@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 use sqlx::{
     Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::{str::FromStr, time::Duration};
 
@@ -24,7 +24,12 @@ impl Store {
         let options = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(5))
+            // WAL with NORMAL sync avoids a full fsync on every commit and stays
+            // durable across application crashes. In-memory databases ignore
+            // this and keep SQLite's `memory` journal mode.
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal);
         if let Some(parent) = options
             .get_filename()
             .parent()
@@ -183,10 +188,40 @@ fn scope(actor: Actor) -> String {
         .unwrap_or_else(|| "global".into())
 }
 
+/// Removes a test database file together with its WAL sidecar files.
+#[cfg(test)]
+pub(crate) fn remove_test_db(path: &std::path::Path) {
+    std::fs::remove_file(path).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(sidecar);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::security::OWNER_ID;
+    #[tokio::test]
+    async fn file_databases_use_wal_with_normal_sync() {
+        let path = std::env::temp_dir().join(format!("botai-wal-{}.db", uuid::Uuid::new_v4()));
+        let store = Store::open(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        let sync: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(sync, 1);
+        store.pool.close().await;
+        remove_test_db(&path);
+    }
     #[tokio::test]
     async fn previous_binary_accepts_newer_additive_migration_entries_after_rollback() {
         let path = std::env::temp_dir().join(format!("botai-rollback-{}.db", uuid::Uuid::new_v4()));
@@ -220,7 +255,7 @@ mod tests {
             .unwrap();
         previous.pool.close().await;
         assert!(Store::open(&url).await.is_err());
-        std::fs::remove_file(path).unwrap();
+        remove_test_db(&path);
     }
     #[tokio::test]
     async fn lessons_and_workflows_are_scoped_and_persist() {
@@ -277,6 +312,6 @@ mod tests {
             "Create a welcome channel"
         );
         store.pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_test_db(&path);
     }
 }
