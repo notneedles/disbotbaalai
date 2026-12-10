@@ -143,6 +143,20 @@ async fn modern_panels_are_owner_only_and_invalid_payloads_do_not_reserve_handle
     assert!(api.writes.lock().await.is_empty());
 }
 #[tokio::test]
+async fn link_button_urls_are_limited_to_512_characters() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let api = MockApi::default();
+    let base = "https://example.com/";
+    for (len, accepted) in [(512, true), (513, false)] {
+        let target = format!("{base}{}", "a".repeat(len - base.len()));
+        assert_eq!(target.len(), len);
+        let panel = json!({"title":"x","buttons":[{"action":"link","label":"Open","url":target}]});
+        let result =
+            panels::prepare(&store, &api, actor(), args(json!({"panel":panel})), &[]).await;
+        assert_eq!(result.is_ok(), accepted, "{len}");
+    }
+}
+#[tokio::test]
 async fn editing_upgrades_legacy_messages_clears_incompatible_fields_and_rechecks_authorship() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     let api = MockApi::default();
