@@ -450,6 +450,54 @@ async fn exact_message_deletion_publishing_and_reactions_have_correct_routes_and
         .is_err()
     );
 }
+/// Serve the announcement message from the inner mock so its GETs are recorded.
+async fn publish_api(message: Value) -> Arc<Api> {
+    let api = api().await;
+    api.responses
+        .lock()
+        .await
+        .remove("GET /channels/93/messages/70");
+    api.inner
+        .get_values
+        .lock()
+        .await
+        .insert("/channels/93/messages/70".into(), message);
+    api
+}
+async fn publish_message_reads(api: &Api) -> usize {
+    api.inner
+        .get_paths
+        .lock()
+        .await
+        .iter()
+        .filter(|path| *path == "/channels/93/messages/70")
+        .count()
+}
+#[tokio::test]
+async fn publishing_without_read_history_fails_on_permissions_before_fetching_the_message() {
+    let api = publish_api(json!({"id":"70","author":{"id":"99"},"content":"news"})).await;
+    api.inner.permissions.store(VIEW | SEND, Ordering::Relaxed);
+    let error = prepare_json(
+        &api,
+        json!({"action":"publish_message","channel":"93","message_id":"70"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("lacks required permissions"));
+    assert_eq!(publish_message_reads(&api).await, 0);
+}
+#[tokio::test]
+async fn publishing_an_already_crossposted_message_is_refused() {
+    let api = publish_api(json!({"id":"70","author":{"id":"99"},"content":"news","flags":1})).await;
+    let error = prepare_json(
+        &api,
+        json!({"action":"publish_message","channel":"93","message_id":"70"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("already published"));
+    assert!(api.inner.writes.lock().await.is_empty());
+}
 #[tokio::test]
 async fn scheduled_events_validate_timezone_time_order_location_and_creator_permissions() {
     let api = api().await;
