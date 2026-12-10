@@ -580,6 +580,89 @@ async fn direct_action_outcomes_are_available_when_conversation_resumes() {
     );
 }
 
+fn without_cache_markers(mut value: Value) -> Value {
+    match &mut value {
+        Value::Object(map) => {
+            map.remove("cache_control");
+            map.values_mut()
+                .for_each(|v| *v = without_cache_markers(v.take()));
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|v| *v = without_cache_markers(v.take())),
+        _ => {}
+    }
+    value
+}
+
+// The bytes the API caches, in its order: tools, system, then the first messages.
+fn rendered_prefix(body: &Value, messages: usize) -> String {
+    let history = &body["messages"].as_array().unwrap()[..messages];
+    without_cache_markers(json!([body["tools"], body["system"], history])).to_string()
+}
+
+#[tokio::test]
+async fn per_turn_context_follows_history_so_the_next_turn_reuses_the_cached_prefix() {
+    let (engine, _, model) = setup(vec![actions(vec![
+        json!({"action":"delete_channel","channel":"50"}),
+    ])])
+    .await;
+    engine.chat(owner(), "delete the channel").await.unwrap();
+    engine.chat(owner(), "What happened?").await.unwrap();
+    engine.chat(owner(), "Thanks").await.unwrap();
+    let requests = model.requests.lock().await;
+    assert_eq!(requests.len(), 4);
+    let bodies: Vec<Value> = requests
+        .iter()
+        .map(|(messages, tools)| crate::ai::request_body(messages, tools).unwrap())
+        .collect();
+    for body in &bodies {
+        let system: Vec<&str> = body["system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["text"].as_str().unwrap())
+            .collect();
+        assert!(system[0].starts_with(SYSTEM));
+        for volatile in [
+            "\"current_time_utc\":",
+            "Authenticated Discord context",
+            "Recent successful operations",
+        ] {
+            assert!(
+                !system.iter().any(|text| text.contains(volatile)),
+                "{volatile}"
+            );
+        }
+    }
+    // Each turn's context comes after the history and the newest request.
+    let last = bodies[3]["messages"].as_array().unwrap();
+    let texts: Vec<String> = last.iter().map(Value::to_string).collect();
+    let position = |needle: &str| texts.iter().position(|t| t.contains(needle)).unwrap();
+    assert_eq!(position("\\\"current_time_utc\\\":"), last.len() - 1);
+    assert_eq!(last[last.len() - 1]["role"], "system");
+    assert!(texts[last.len() - 1].contains("Recent successful operations"));
+    assert!(position("delete the channel") < position("What happened?"));
+    assert!(position("What happened?") < position("Thanks"));
+    assert_eq!(position("Thanks"), last.len() - 2);
+    // Consecutive turns render identical bytes through the previous turn's
+    // breakpoint, which ends that turn's request just before its context.
+    for (previous, next) in [(&bodies[0], &bodies[2]), (&bodies[2], &bodies[3])] {
+        let shared = previous["messages"].as_array().unwrap().len() - 1;
+        assert!(shared > 0);
+        assert_eq!(
+            rendered_prefix(previous, shared),
+            rendered_prefix(next, shared)
+        );
+        let newest = &previous["messages"][shared - 1];
+        assert_eq!(newest["role"], "user");
+        assert_eq!(
+            newest["content"].as_array().unwrap().last().unwrap()["cache_control"],
+            json!({"type":"ephemeral"})
+        );
+    }
+}
+
 #[tokio::test]
 async fn history_is_bounded_and_requests_stop_after_eight_rounds() {
     let inspect = actions(vec![json!({"action":"inspect","resource":"server"})]);
