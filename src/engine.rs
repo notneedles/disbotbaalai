@@ -152,6 +152,9 @@ impl Engine {
                 if let Err(error) = crate::ticket_ops::prune_exports(&maintenance.store).await {
                     tracing::warn!(error=%maintenance.clean(&error.to_string()),"Transcript retention failed");
                 }
+                if let Err(error) = crate::outbox::prune(&maintenance.store).await {
+                    tracing::warn!(error=%maintenance.clean(&error.to_string()),"Report retention failed");
+                }
             }
         });
         let engine = self.clone();

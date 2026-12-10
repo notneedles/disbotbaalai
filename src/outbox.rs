@@ -33,6 +33,14 @@ pub async fn enqueue<'e>(
 }
 pub async fn recover(store: &Store) -> Result<()> {
     sqlx::query("UPDATE notification_outbox SET status='unknown',detail='Interrupted during delivery; never automatically resent' WHERE status='attempting'").execute(&store.pool).await?;
+    prune(store).await
+}
+/// Deletes finished reports after 30 days. Rows still `queued` or `attempting`
+/// are never touched; `created_at` is the only timestamp a row has.
+pub async fn prune(store: &Store) -> Result<()> {
+    sqlx::query("DELETE FROM notification_outbox WHERE status IN ('sent','failed','unknown') AND created_at<unixepoch()-2592000")
+        .execute(&store.pool)
+        .await?;
     Ok(())
 }
 /// Only the authenticated owner's original guild conversation or their DM can receive reports.
