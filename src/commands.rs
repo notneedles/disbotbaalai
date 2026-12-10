@@ -140,6 +140,14 @@ pub async fn on_error(error: poise::FrameworkError<'_, Data, Error>) {
                     .allowed_mentions(serenity::CreateAllowedMentions::new()),
             )
             .await;
+    } else if let poise::FrameworkError::Setup {
+        error, framework, ..
+    } = &error
+    {
+        // No Data exists yet, so poise would park every later event forever.
+        // Stop the gateway so main exits and the supervisor restarts the bot.
+        tracing::error!(error=%crate::config::redact(&error.to_string(), &[]),"Discord startup setup failed; stopping the gateway");
+        framework.shard_manager().shutdown_all().await;
     } else if let poise::FrameworkError::EventHandler {
         error,
         event,
