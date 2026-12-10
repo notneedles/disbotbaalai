@@ -887,6 +887,54 @@ async fn emoji_edit_permissions_distinguish_bot_created_and_other_creators() {
     );
 }
 #[tokio::test]
+async fn deleting_emojis_and_webhooks_fetches_the_resource_only_for_its_guard() {
+    let api = api().await;
+    let reads = |action: Value| {
+        let api = api.clone();
+        async move {
+            let before = api.reads.load(Ordering::Relaxed);
+            prepare_json(&api, action).await.unwrap();
+            api.reads.load(Ordering::Relaxed) - before
+        }
+    };
+    // Creating a webhook reads nothing beyond the server snapshot, so each
+    // delete should add exactly one GET: the one its guard makes.
+    let world = reads(json!({"action":"create_webhook","channel":"50","name":"Updates"})).await;
+    assert_eq!(
+        reads(json!({"action":"delete_emoji","emoji_id":"400"})).await,
+        world + 1
+    );
+    assert_eq!(
+        reads(json!({"action":"delete_webhook","webhook_id":"500"})).await,
+        world + 1
+    );
+
+    // A webhook that does not exist is still refused by the guard before any write.
+    api.inner.get_errors.lock().await.insert(
+        "/webhooks/501".into(),
+        crate::discord::DiscordHttpError::new(
+            404,
+            Method::GET,
+            "/webhooks/501",
+            &json!({"code":10015,"message":"Unknown Webhook"}),
+            &[],
+        ),
+    );
+    assert!(
+        prepare_json(&api, json!({"action":"delete_webhook","webhook_id":"501"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        api.inner
+            .get_paths
+            .lock()
+            .await
+            .contains(&"/webhooks/501".to_string())
+    );
+    assert!(api.inner.writes.lock().await.is_empty());
+}
+#[tokio::test]
 async fn webhook_tokens_never_reach_model_history_or_inspection_results() {
     let api = api().await;
     let model = Arc::new(MockModel::scripted(vec![model_tool(

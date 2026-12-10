@@ -28,7 +28,6 @@ pub(super) async fn prepare(
             roles,
         } => {
             let id = discord::parse_id(&emoji_id)?;
-            entity(w, api, Entity::Emoji, id).await?;
             guard(p, ExtendedGuard::ExpressionPermission { id });
             let mut body = json!({});
             if let Some(name) = name {
@@ -52,7 +51,6 @@ pub(super) async fn prepare(
         }
         Action::DeleteEmoji { emoji_id } => {
             let id = discord::parse_id(&emoji_id)?;
-            entity(w, api, Entity::Emoji, id).await?;
             guard(p, ExtendedGuard::ExpressionPermission { id });
             write(
                 p,
@@ -84,7 +82,6 @@ pub(super) async fn prepare(
             channel,
         } => {
             let id = discord::parse_id(&webhook_id)?;
-            entity(w, api, Entity::Webhook, id).await?;
             guard(
                 p,
                 ExtendedGuard::Entity {
@@ -118,7 +115,6 @@ pub(super) async fn prepare(
         }
         Action::DeleteWebhook { webhook_id } => {
             let id = discord::parse_id(&webhook_id)?;
-            entity(w, api, Entity::Webhook, id).await?;
             guard(
                 p,
                 ExtendedGuard::Entity {

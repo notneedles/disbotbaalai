@@ -85,7 +85,6 @@ pub(super) async fn prepare(
         }
         Action::DeleteAutoMod { rule_id } => {
             let id = discord::parse_id(&rule_id)?;
-            entity(w, api, Entity::AutoMod, id).await?;
             guard(
                 p,
                 ExtendedGuard::Entity {
