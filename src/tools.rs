@@ -213,6 +213,9 @@ pub enum Guard {
     MemberExists(u64),
     MemberBelow(u64, bool),
     Grant(u64),
+    /// Bits allowed or denied in a channel overwrite; the channel is `None`
+    /// when the overwrite is written while creating a new channel.
+    OverwriteGrant(Option<u64>, u64),
     Position(u16),
     Message(u64, u64, bool),
     Invite(String),
@@ -707,7 +710,8 @@ pub(crate) async fn build(
                 allow & deny == 0,
                 "Allow and deny permissions must not overlap."
             );
-            p.guards.push(Guard::Grant(allow | deny));
+            p.guards
+                .push(Guard::OverwriteGrant(Some(channel), allow | deny));
             let body=(!remove).then(|| json!({"type":match kind {OverwriteKind::Role=>0,OverwriteKind::Member=>1},"allow":allow.to_string(),"deny":deny.to_string()}));
             push(
                 &mut p,
@@ -1092,6 +1096,21 @@ pub(crate) async fn validate_guard(
             *bits & !world.base_permissions()? == 0,
             "Bot cannot grant or modify permissions it does not have."
         ),
+        Guard::OverwriteGrant(channel, bits) => {
+            ensure!(
+                *bits & !world.base_permissions()? == 0,
+                "Bot cannot grant or modify permissions it does not have."
+            );
+            ensure!(
+                *bits & MANAGE_ROLES == 0
+                    || world.base_permissions()? == u64::MAX
+                    || channel
+                        .map(|channel| world.overwrite_permissions(channel))
+                        .transpose()?
+                        .is_some_and(|explicit| explicit & MANAGE_ROLES != 0),
+                "Discord only lets the bot allow or deny Manage Permissions in a channel overwrite when it has Administrator or its own Manage Permissions overwrite in that channel."
+            );
+        }
         Guard::Position(position) => ensure!(
             i64::from(*position) < world.highest(&world.me),
             "Cannot move a role to or above the bot's highest role."
