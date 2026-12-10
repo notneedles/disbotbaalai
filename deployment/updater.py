@@ -214,6 +214,9 @@ class Worker:
             copy_project(self.seed, self.current)
             marker.write_text(self.seed_hash)
             (self.updates / "active.json").unlink(missing_ok=True)
+            # Supervisors only launch releases built from their own image, so
+            # every earlier release is now unreachable.
+            self.delete_releases([p.name for p in (self.updates / "releases").glob("*")])
         self.busy = None
         for record in (self.updates / "status").glob("*.json"):
             job = json.loads(record.read_text())
@@ -225,6 +228,25 @@ class Worker:
 
     def save(self, job):
         atomic_json(self.updates / "status" / (job["id"] + ".json"), job)
+
+    def delete_releases(self, job_ids):
+        """Delete release directories, never the one active.json points to."""
+        active = self.updates / "active.json"
+        live = json.loads(active.read_text()).get("job_id") if active.exists() else None
+        for job_id in job_ids:
+            release = self.updates / "releases" / job_id
+            if job_id != live and JOB_ID.fullmatch(job_id) and release.is_dir() and not release.is_symlink():
+                shutil.rmtree(release, ignore_errors=True)
+
+    def prune_releases(self, keep=3):
+        """Keep the active release and its newest rollback targets; delete the rest."""
+        kept = []
+        active = self.updates / "active.json"
+        entry = json.loads(active.read_text()) if active.exists() else None
+        while entry and len(kept) < keep and entry.get("job_id") not in kept:
+            kept.append(entry["job_id"])
+            entry = self.job(entry["job_id"]).get("previous")
+        self.delete_releases([p.name for p in (self.updates / "releases").glob("*") if p.name not in kept])
 
     def job(self, job_id):
         if not JOB_ID.fullmatch(job_id):
@@ -513,6 +535,11 @@ class Worker:
                 self.save(job)
                 if job["status"] == "failed":
                     self.busy = None
+                try:
+                    # A binary copied before a late failure can never be activated.
+                    self.delete_releases([job_id])
+                except (OSError, ValueError):
+                    pass
 
     def outcome(self, job_id, ready):
         with self.lock:
@@ -524,6 +551,11 @@ class Worker:
             atomic_json(self.journal, {"job_id":job_id,"ready":ready})
             job = self._finish_transition(job_id, ready)
             self.busy = None
+            if job["status"] == "succeeded":
+                try:
+                    self.prune_releases()
+                except (OSError, ValueError, TypeError):
+                    pass  # Housekeeping must never fail an acknowledged activation.
             return job
 
     def _finish_transition(self, job_id, ready):
