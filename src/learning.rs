@@ -472,9 +472,16 @@ pub fn requests_capability(text: &str) -> bool {
         .replace(['’', '\''], " ");
     // This is only the fallback for an explicit implementation instruction.
     // Questions, quotations and negative requests stay with the chat model.
+    // Negative phrases match whole words, the last one optionally with a
+    // common French ending ("ne changez"), so "qu on ajoute" and
+    // "une changelog" don't count as "n ajoute" and "ne change".
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    const ENDINGS: [&str; 8] = ["", "s", "r", "z", "es", "er", "ez", "nt"];
     if [
         "do not",
-        "don't",
         "don t",
         "without changing",
         "without updating",
@@ -488,8 +495,16 @@ pub fn requests_capability(text: &str) -> bool {
         "not yet",
     ]
     .iter()
-    .any(|phrase| text.contains(phrase))
-    {
+    .any(|phrase| {
+        let phrase: Vec<&str> = phrase.split(' ').collect();
+        let (last, init) = phrase.split_last().expect("phrases are not empty");
+        words.windows(phrase.len()).any(|window| {
+            window[..init.len()] == *init
+                && window[init.len()]
+                    .strip_prefix(last)
+                    .is_some_and(|ending| ENDINGS.contains(&ending))
+        })
+    }) {
         return false;
     }
     let mut command = text.trim();
