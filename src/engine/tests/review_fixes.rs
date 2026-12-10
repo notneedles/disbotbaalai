@@ -222,6 +222,25 @@ async fn channel_topic_edits_use_channel_type_limits_and_discord_character_lengt
 }
 
 #[tokio::test]
+async fn server_description_limit_counts_discord_characters_not_bytes() {
+    let api = MockApi::default();
+    let accented = format!("{}{}", "é".repeat(25), "x".repeat(75));
+    assert_eq!(accented.chars().count(), 100);
+    assert!(accented.len() > 120);
+    for (description, valid) in [(accented, true), ("x".repeat(121), false)] {
+        let result = tools::prepare(
+            owner(),
+            &api,
+            serde_json::from_value(json!({"action":"edit_server","description":description}))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(result.is_ok(), valid);
+    }
+    assert!(api.writes.lock().await.is_empty());
+}
+
+#[tokio::test]
 async fn reset_during_an_ai_request_does_not_resurrect_history() {
     struct Held {
         entered: tokio::sync::Notify,
