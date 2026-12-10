@@ -3,12 +3,12 @@ use async_trait::async_trait;
 use reqwest::{Client, Method, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 mod errors;
-pub use errors::DiscordHttpError;
+pub use errors::{DiscordHttpError, DiscordNotSent};
 
 #[async_trait]
 pub trait DiscordApi: Send + Sync {
@@ -38,6 +38,7 @@ pub struct DiscordRest {
     next_request: Mutex<Instant>,
     endpoint: String,
     pacing: Duration,
+    budget: Duration,
 }
 impl DiscordRest {
     pub fn new(token: String) -> Result<Self> {
@@ -65,6 +66,7 @@ impl DiscordRest {
             next_request: Mutex::new(Instant::now()),
             endpoint: endpoint.trim_end_matches('/').into(),
             pacing,
+            budget: Duration::from_secs(90),
         })
     }
     pub fn set_bot_id(&self, id: u64) {
@@ -76,6 +78,7 @@ impl DiscordRest {
         path: &str,
         body: Option<Value>,
         reason: Option<&str>,
+        sent: &AtomicBool,
     ) -> Result<Value> {
         ensure!(self.bot_id() != 0, "Discord connection is not ready.");
         // One shared gate also covers global limits. Hold it until headers/body
@@ -109,6 +112,7 @@ impl DiscordRest {
             }
             // Only an explicit 429 is known to have rejected this request.
             // Transport errors, malformed success bodies and 5xx are never retried.
+            sent.store(true, Ordering::Relaxed);
             let response=request.send().await.map_err(|_|anyhow::anyhow!("Discord request failed or timed out; the outcome may be unknown. Inspect the server before retrying."))?;
             let status = response.status();
             let retry = header_seconds(response.headers(), "retry-after");
@@ -203,8 +207,11 @@ impl DiscordRest {
         body: Option<Value>,
         reason: Option<&str>,
     ) -> Result<Value> {
-        tokio::time::timeout(Duration::from_secs(90),self.request(method,path,body,reason)).await
-            .map_err(|_|anyhow::anyhow!("Discord request exceeded its time budget; the outcome may be unknown. No uncertain request was retried."))?
+        // The budget also covers the shared queue and cooldowns, so only report
+        // an unknown outcome once a request may actually have reached Discord.
+        let sent = AtomicBool::new(false);
+        tokio::time::timeout(self.budget,self.request(method,path,body,reason,&sent)).await
+            .map_err(|_|if sent.load(Ordering::Relaxed){anyhow::anyhow!("Discord request exceeded its time budget; the outcome may be unknown. No uncertain request was retried.")}else{DiscordNotSent.into()})?
     }
 }
 

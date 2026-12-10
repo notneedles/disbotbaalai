@@ -1,6 +1,6 @@
 use crate::{
     config::redact,
-    discord::{self, DiscordApi, DiscordHttpError},
+    discord::{self, DiscordApi, DiscordHttpError, DiscordNotSent},
     security::Actor,
     store::Store,
     tools::{self, Prepared},
@@ -640,9 +640,10 @@ impl JobService {
                             .await?;
                     }
                     Err(error) => {
-                        let safe = error
-                            .downcast_ref::<DiscordHttpError>()
-                            .is_some_and(|e| (400..500).contains(&e.status) && e.status != 408);
+                        let safe = error.downcast_ref::<DiscordNotSent>().is_some()
+                            || error
+                                .downcast_ref::<DiscordHttpError>()
+                                .is_some_and(|e| (400..500).contains(&e.status) && e.status != 408);
                         let status = if safe { "failed" } else { "unknown" };
                         sqlx::query("UPDATE management_operations SET status=?,detail=? WHERE job_id=? AND step=? AND ordinal=?").bind(status).bind(self.clean(&error.to_string())).bind(id).bind(index).bind(ordinal).execute(&self.store.pool).await?;
                         self.step_failure(
