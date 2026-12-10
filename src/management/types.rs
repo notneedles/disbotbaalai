@@ -293,6 +293,7 @@ pub enum Action {
         system_channel: Option<String>,
         rules_channel: Option<String>,
         updates_channel: Option<String>,
+        /// Discord locale code, e.g. fr, en-US, es-419.
         preferred_locale: Option<String>,
         system_channel_flags: Option<u32>,
     },

@@ -649,6 +649,31 @@ async fn webhook_movement_and_guild_settings_validate_channel_types_and_membersh
     assert!(body["system_channel_id"].is_null());
 }
 #[tokio::test]
+async fn server_settings_accept_only_discord_locales() {
+    let api = api().await;
+    let settings = prepare_json(
+        &api,
+        json!({"action":"server_settings","preferred_locale":"es-419"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        settings.operations[0].body.as_ref().unwrap()["preferred_locale"],
+        "es-419"
+    );
+    for locale in ["--", "xx"] {
+        assert!(
+            prepare_json(
+                &api,
+                json!({"action":"server_settings","preferred_locale":locale})
+            )
+            .await
+            .is_err(),
+            "{locale} should be rejected"
+        );
+    }
+}
+#[tokio::test]
 async fn management_preflight_is_atomic_and_execution_stops_after_first_failed_mutation() {
     let api = api().await;
     let bot = engine(
