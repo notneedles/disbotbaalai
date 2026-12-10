@@ -1075,7 +1075,7 @@ impl Engine {
                 let args: ServerActions = parse_tool_args(args)?;
                 ensure!(
                     !args.actions.is_empty() && args.actions.len() <= 25,
-                    "Supply 1–25 server actions."
+                    ToolArgumentError("Supply 1–25 server actions.".into())
                 );
                 let world = tools::owner_world(effective, self.api.as_ref())
                     .await
@@ -1103,7 +1103,7 @@ impl Engine {
             }
             "manage_server"=> {
                 let args:ManagementActions=parse_tool_args(args)?;
-                ensure!(!args.actions.is_empty()&&args.actions.len()<=25,"Supply 1–25 management actions.");
+                ensure!(!args.actions.is_empty()&&args.actions.len()<=25,ToolArgumentError("Supply 1–25 management actions.".into()));
                 let mut batch=Vec::new();for action in args.actions {batch.push(management::prepare(effective,self.api.as_ref(),action).await.context(ToolPreflight)?);}
                 *mutations+=batch.iter().filter(|action|action.mutates()).count();
                 self.execute(actor,batch).await?
@@ -1305,7 +1305,7 @@ struct Workflow {
 fn required<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str> {
     value
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Specify {name}."))
+        .ok_or_else(|| ToolArgumentError(format!("Specify {name}.")).into())
 }
 /// The definitions never change at runtime, so their schemas are generated once.
 fn owner_tools(code_updates: bool) -> &'static [Value] {
