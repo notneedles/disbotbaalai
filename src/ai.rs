@@ -117,8 +117,14 @@ impl LanguageModel for Anthropic {
                 return Err(error);
             }
         };
-        self.settle(reservation.as_deref(), response.get("usage"), false)
-            .await?;
+        // The response is already paid for, so a ledger or alert error must not
+        // discard it; an unsettled row stays conservatively reserved.
+        if let Err(error) = self
+            .settle(reservation.as_deref(), response.get("usage"), false)
+            .await
+        {
+            tracing::warn!(%error, "Could not settle a successful Claude response");
+        }
         if let Some(usage) = response.get("usage") {
             tracing::info!(
                 model = MODEL,
