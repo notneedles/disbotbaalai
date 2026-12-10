@@ -458,6 +458,50 @@ async fn menu_opens_private_ticket_once_and_authorized_close_deletes_only_that_t
 }
 
 #[tokio::test]
+async fn a_new_ticket_nobody_writes_in_triggers_the_inactivity_alert() {
+    let (service, api) = setup().await;
+    let output = service.panel(owner(), panel()).await.unwrap();
+    let custom = format!(
+        "botai:ticket:select:{}",
+        output["panel_id"].as_str().unwrap()
+    );
+    service
+        .interact(member(), 88, &custom, &["0".into()])
+        .await
+        .unwrap();
+    let store = service.store.clone();
+    let jobs = Arc::new(crate::jobs::JobService::new(
+        store.clone(),
+        api.clone(),
+        vec![],
+    ));
+    let rules = crate::automations::AutomationService::new(store.clone(), jobs, api, vec![]);
+    let saved = rules
+        .command(
+            Actor {
+                channel: 50,
+                ..owner()
+            },
+            serde_json::from_value(json!({"operation":"save","name":"Stale","kind":"ticket_alert","inactivity_seconds":60,"interval_seconds":60}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let next: i64 = sqlx::query_scalar("SELECT next_run FROM automations WHERE id=?")
+        .bind(saved["id"].as_str().unwrap())
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    rules.tick_at(next + 3600).await.unwrap();
+    let alerts: Vec<String> = sqlx::query_scalar("SELECT content FROM notification_outbox")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].contains("inactivity threshold reached"));
+}
+
+#[tokio::test]
 async fn forged_channel_message_topic_or_server_cannot_trigger_a_ticket() {
     let (service, api) = setup().await;
     let output = service.panel(owner(), panel()).await.unwrap();

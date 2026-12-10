@@ -444,7 +444,10 @@ impl TicketService {
         let channel = discord::id(channel)?;
         match args.operation {
             TicketOperation::Reconcile => {
-                sqlx::query("UPDATE tickets SET channel_id=?,status='open',detail='Owner reconciled existing channel; no creation retried' WHERE id=?").bind(channel.to_string()).bind(&id).execute(&self.store.pool).await?;
+                let mut transaction = self.store.pool.begin().await?;
+                sqlx::query("UPDATE tickets SET channel_id=?,status='open',detail='Owner reconciled existing channel; no creation retried' WHERE id=?").bind(channel.to_string()).bind(&id).execute(&mut *transaction).await?;
+                crate::ticket_ops::start_activity(&mut *transaction, &id).await?;
+                transaction.commit().await?;
                 Ok(
                     json!({"id":id,"status":"open","channel_id":channel.to_string(),"mutations_retried":false}),
                 )
@@ -848,11 +851,14 @@ impl TicketService {
                 return Err(error);
             }
         };
+        let mut transaction = self.store.pool.begin().await?;
         sqlx::query("UPDATE tickets SET channel_id=?,status='open' WHERE id=?")
             .bind(channel.to_string())
             .bind(&id)
-            .execute(&self.store.pool)
+            .execute(&mut *transaction)
             .await?;
+        crate::ticket_ops::start_activity(&mut *transaction, &id).await?;
+        transaction.commit().await?;
         let welcome = self
             .api
             .call(
