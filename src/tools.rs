@@ -847,8 +847,32 @@ pub(crate) async fn build(
                 .await?,
             )?;
             ensure!(!messages.is_empty(), "No messages found to purge.");
-            for message in messages {
-                let message = discord::id(&message)?;
+            let ids = messages
+                .iter()
+                .map(discord::id)
+                .collect::<Result<Vec<_>>>()?;
+            // Discord bulk-deletes 2–100 messages younger than 14 days in one
+            // request; anything older must be deleted one by one.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis() as u64;
+            let cutoff = now.saturating_sub(BULK_DELETE_MAX_AGE_MS);
+            let (recent, old): (Vec<u64>, Vec<u64>) =
+                ids.iter().partition(|&&id| snowflake_millis(id) > cutoff);
+            let singles = if recent.len() >= 2 {
+                push(
+                    &mut p,
+                    Method::POST,
+                    format!("/channels/{channel}/messages/bulk-delete"),
+                    Some(
+                        json!({"messages": recent.iter().map(u64::to_string).collect::<Vec<_>>()}),
+                    ),
+                );
+                old
+            } else {
+                ids.clone()
+            };
+            for message in singles {
                 push(
                     &mut p,
                     Method::DELETE,
@@ -859,7 +883,7 @@ pub(crate) async fn build(
 
             p.summary = format!(
                 "Delete {} specific messages from channel {channel}",
-                p.operations.len()
+                ids.len()
             );
         }
         Action::SendMessage {
@@ -1121,6 +1145,14 @@ pub(crate) async fn validate_guard(
         }
     }
     Ok(())
+}
+/// Messages older than this are deleted one by one. Discord refuses to
+/// bulk-delete messages older than 14 days; a day of margin covers clock skew
+/// and a queued job running some time after it was prepared.
+const BULK_DELETE_MAX_AGE_MS: u64 = 13 * 24 * 60 * 60 * 1000;
+/// Creation time of a Discord snowflake, in milliseconds since the Unix epoch.
+fn snowflake_millis(id: u64) -> u64 {
+    (id >> 22) + 1_420_070_400_000
 }
 fn push(p: &mut Prepared, method: Method, path: String, body: Option<Value>) {
     p.operations.push(Operation {
