@@ -71,16 +71,19 @@ async fn plan(
     })?;
     let mut body = Map::new();
     let mut changes = Vec::new();
-    for (field, source) in [("avatar", args.avatar), ("banner", args.banner)] {
-        let Some(source) = source else { continue };
-        let source = source.trim();
-        if source.is_empty() {
+    // CDN downloads skip the paced REST client, so both run at once. Results
+    // are still read avatar first, so the same error wins as before.
+    let (avatar, banner) = tokio::join!(
+        fetch(api, args.avatar.as_deref()),
+        fetch(api, args.banner.as_deref())
+    );
+    for (field, image) in [("avatar", avatar), ("banner", banner)] {
+        let Some(image) = image? else { continue };
+        let Some(image) = image else {
             body.insert(field.into(), Value::Null);
             changes.push(format!("removed its {field}"));
             continue;
-        }
-        images::cdn_url(source)?;
-        let image = api.cdn_file(source, MAX_IMAGE_BYTES).await?;
+        };
         body.insert(field.into(), json!(images::data_uri(&image)?));
         changes.push(format!(
             "set its {field} ({} KiB image)",
@@ -107,6 +110,19 @@ async fn plan(
     );
     let summary = format!("The bot {} in server {guild}", changes.join(", "));
     Ok((guild, Value::Object(body), summary))
+}
+
+/// One image field: `None` leaves it alone, `Some(None)` removes it and
+/// `Some(Some(bytes))` is the downloaded new image.
+async fn fetch(api: &dyn DiscordApi, source: Option<&str>) -> Result<Option<Option<Vec<u8>>>> {
+    let Some(source) = source.map(str::trim) else {
+        return Ok(None);
+    };
+    if source.is_empty() {
+        return Ok(Some(None));
+    }
+    images::cdn_url(source)?;
+    Ok(Some(Some(api.cdn_file(source, MAX_IMAGE_BYTES).await?)))
 }
 
 #[cfg(test)]
