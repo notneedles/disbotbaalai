@@ -214,6 +214,10 @@ pub async fn prepare(
             Button::Link { label, url: target } => {
                 text(label, 80, "Button label")?;
                 url(target)?;
+                ensure!(
+                    target.encode_utf16().count() <= 512,
+                    "Link button URLs must be at most 512 Discord characters"
+                );
             }
             Button::Reply {
                 label, text: reply, ..
