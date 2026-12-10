@@ -351,9 +351,76 @@ async fn direct_purge_preserves_prepared_message_ids() {
     *api.messages.lock().await = vec![json!({"id":"72"})];
     engine.execute(owner(), vec![prepared]).await.unwrap();
     let writes = api.writes.lock().await;
+    // IDs 70 and 71 date from 2015, too old for a bulk delete.
     assert_eq!(writes.len(), 2);
     assert_eq!(writes[0].1, "/channels/50/messages/70");
     assert_eq!(writes[1].1, "/channels/50/messages/71");
+}
+
+/// A message ID whose snowflake timestamp is `age` before now.
+fn message_aged(age: Duration, sequence: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let created = now - age.as_millis() as u64;
+    (((created - 1_420_070_400_000) << 22) | sequence).to_string()
+}
+
+async fn purge_writes(ids: &[String]) -> Vec<(String, String, Option<Value>)> {
+    let (engine, api, _) = setup(vec![]).await;
+    *api.messages.lock().await = ids.iter().map(|id| json!({"id":id})).collect();
+    let action =
+        serde_json::from_value(json!({"action":"purge","channel":"50","limit":ids.len().max(1)}))
+            .unwrap();
+    let prepared = tools::prepare(owner(), api.as_ref(), action).await.unwrap();
+    // Execution deletes the prepared IDs, not whatever the channel holds now.
+    *api.messages.lock().await = vec![json!({"id":"72"})];
+    engine.execute(owner(), vec![prepared]).await.unwrap();
+    api.writes.lock().await.clone()
+}
+
+#[tokio::test]
+async fn purging_recent_messages_uses_one_bulk_delete() {
+    let ids: Vec<_> = (0..50)
+        .map(|i| message_aged(Duration::from_secs(3600), i))
+        .collect();
+    let writes = purge_writes(&ids).await;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, "POST");
+    assert_eq!(writes[0].1, "/channels/50/messages/bulk-delete");
+    assert_eq!(writes[0].2, Some(json!({"messages":ids})));
+}
+
+#[tokio::test]
+async fn purging_old_messages_deletes_them_one_by_one_beside_the_bulk_delete() {
+    let day = Duration::from_secs(86_400);
+    let young = vec![
+        message_aged(Duration::from_secs(60), 0),
+        message_aged(day, 1),
+        message_aged(day * 12, 2),
+    ];
+    let old = vec![message_aged(day * 15, 3), message_aged(day * 30, 4)];
+    let ids = [young.clone(), old.clone()].concat();
+    let writes = purge_writes(&ids).await;
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0].0, "POST");
+    assert_eq!(writes[0].1, "/channels/50/messages/bulk-delete");
+    assert_eq!(writes[0].2, Some(json!({"messages":young})));
+    for (write, id) in writes[1..].iter().zip(&old) {
+        assert_eq!(write.0, "DELETE");
+        assert_eq!(write.1, format!("/channels/50/messages/{id}"));
+    }
+}
+
+#[tokio::test]
+async fn purging_one_recent_message_uses_a_single_delete() {
+    let id = message_aged(Duration::from_secs(60), 0);
+    let writes = purge_writes(std::slice::from_ref(&id)).await;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, "DELETE");
+    assert_eq!(writes[0].1, format!("/channels/50/messages/{id}"));
+    assert_eq!(writes[0].2, None);
 }
 
 #[tokio::test]
