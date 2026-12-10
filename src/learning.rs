@@ -113,7 +113,7 @@ impl CapabilityLearner {
         // A fresh invocation can mark an interrupted read-only plan, but never resubmit an uncertain build request.
         sqlx::query("UPDATE capability_jobs SET status='interrupted',detail='Planning interrupted by restart; no automatic resubmission',updated_at=unixepoch() WHERE status='planning'").execute(&self.store.pool).await?;
         if let Some(row)=sqlx::query("SELECT id FROM capability_jobs WHERE status IN ('building','submitting','unknown') ORDER BY created_at DESC LIMIT 1").fetch_optional(&self.store.pool).await? {
-            let current=self.status(actor,LearningStatus {id:Some(row.get("id"))}).await?;
+            let current=self.jobs(actor,None,LearningStatus {id:Some(row.get("id"))}).await?;
             if !matches!(current["status"].as_str(),Some("succeeded"|"failed"|"rolled_back")) {return Ok(json!({"busy":true,"existing_job":current,"notice":"No duplicate capability build was submitted. Inspect the current job first."}));}
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -345,8 +345,18 @@ impl CapabilityLearner {
         if let Ok(_idle) = self.lock.try_lock() {
             sqlx::query("UPDATE capability_jobs SET status=CASE WHEN status='submitting' THEN 'unknown' ELSE 'interrupted' END,detail='Interrupted by restart; inspect worker status before retrying',updated_at=unixepoch() WHERE status IN ('planning','submitting')").execute(&self.store.pool).await?;
         }
-        let rows=sqlx::query("SELECT * FROM capability_jobs WHERE requester=? AND (? IS NULL OR id=?) ORDER BY created_at DESC LIMIT 10")
-            .bind(actor.user.to_string()).bind(&args.id).bind(&args.id).fetch_all(&self.store.pool).await?;
+        self.jobs(actor, Some(actor.user), args).await
+    }
+    /// With no requester this sees every owner's jobs; only `learn` uses that, to detect any build in flight.
+    async fn jobs(
+        &self,
+        actor: Actor,
+        requester: Option<u64>,
+        args: LearningStatus,
+    ) -> Result<Value> {
+        let requester = requester.map(|user| user.to_string());
+        let rows=sqlx::query("SELECT * FROM capability_jobs WHERE (? IS NULL OR requester=?) AND (? IS NULL OR id=?) ORDER BY created_at DESC LIMIT 10")
+            .bind(&requester).bind(&requester).bind(&args.id).bind(&args.id).fetch_all(&self.store.pool).await?;
         let mut jobs = Vec::new();
         for row in rows {
             let id: String = row.get("id");
