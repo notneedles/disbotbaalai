@@ -91,6 +91,44 @@ async fn welcome_description_is_persistent_preserves_rich_embed_and_does_not_rep
     assert_eq!(welcome["allowed_mentions"]["parse"], json!([]));
 }
 #[tokio::test]
+async fn ticket_welcome_escapes_markdown_in_username() {
+    let (service, api) = setup().await;
+    api.get_values.lock().await.insert(
+        "/guilds/10/members/2".into(),
+        json!({"user":{"id":"2","username":"__a_b__"},"roles":["30"]}),
+    );
+    let created = service
+        .panel(
+            owner(),
+            TicketPanel {
+                welcome_embed: Some(
+                    serde_json::from_value(json!({"description":"Bienvenue {username}"})).unwrap(),
+                ),
+                ..panel()
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .interact(
+            member(),
+            88,
+            &format!(
+                "botai:ticket:select:{}",
+                created["panel_id"].as_str().unwrap()
+            ),
+            &["0".into()],
+        )
+        .await
+        .unwrap();
+    let writes = api.writes.lock().await;
+    let welcome = writes[2].2.as_ref().unwrap();
+    assert_eq!(
+        welcome["embeds"][0]["description"],
+        r"Bienvenue \_\_a\_b\_\_"
+    );
+}
+#[tokio::test]
 async fn stale_panels_are_reconciled_but_permission_errors_do_not_remove_valid_panels() {
     let (service, api) = setup().await;
     service.panel(owner(), panel()).await.unwrap();

@@ -967,11 +967,12 @@ fn ticket_welcome(config: &Config, topic: &str, username: &str, user: u64) -> Re
     if embed.title.is_none() {
         embed.title = Some(topic.into());
     }
+    let username = crate::welcome::escape_username(username);
     let render = |text: &mut String| {
         for (key, value) in [
             ("{type_of_ticket}", topic),
             ("{topic}", topic),
-            ("{username}", username),
+            ("{username}", &username),
             ("{user_id}", &user.to_string()),
         ] {
             *text = text.replace(key, value);
