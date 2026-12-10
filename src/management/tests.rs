@@ -403,6 +403,27 @@ async fn thread_and_forum_operations_bind_parent_server_and_existing_tags() {
     assert!(edit.validate(owner(), api.as_ref()).await.is_err());
 }
 #[tokio::test]
+async fn forum_tag_emoji_must_be_unicode() {
+    let api = api().await;
+    assert!(
+        prepare_json(
+            &api,
+            json!({"action":"forum_tags","channel":"92","tags":[{"name":"Fun","emoji":":smile:"}]}),
+        )
+        .await
+        .is_err()
+    );
+    let tags = prepare_json(
+        &api,
+        json!({"action":"forum_tags","channel":"92","tags":[{"name":"Hot","emoji":"🔥"}]}),
+    )
+    .await
+    .unwrap();
+    let body = tags.operations[0].body.as_ref().unwrap();
+    assert_eq!(body["available_tags"][0]["emoji_name"], "🔥");
+    assert!(api.inner.writes.lock().await.is_empty());
+}
+#[tokio::test]
 async fn thread_membership_uses_self_endpoint_for_the_bot_and_guards_pinned_flags() {
     let api = api().await;
     let join = prepare_json(
@@ -494,6 +515,31 @@ async fn exact_message_deletion_publishing_and_reactions_have_correct_routes_and
         )
         .await
         .is_err()
+    );
+}
+#[tokio::test]
+async fn reaction_emoji_is_trimmed_before_encoding() {
+    let api = api().await;
+    let padded = prepare_json(
+        &api,
+        json!({"action":"react","channel":"50","message_id":"70","operation":"add","emoji":"👍 "}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        padded.operations[0].path,
+        "/channels/50/messages/70/reactions/%F0%9F%91%8D/@me"
+    );
+    let animated = prepare_json(
+        &api,
+        json!({"action":"react","channel":"50","message_id":"70","operation":"add","emoji":" <a:pixel:400> "}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        animated.operations[0]
+            .path
+            .ends_with("/reactions/pixel:400/@me")
     );
 }
 #[tokio::test]
