@@ -113,7 +113,8 @@ impl AutomationService {
                         let config: Config = serde_json::from_str(&row.get::<String, _>("config"))?;
                         let kind: Kind =
                             serde_json::from_value(json!(row.get::<String, _>("kind")))?;
-                        self.validate(guild, &kind, &config).await?;
+                        let mut world = World::fetch(self.api.as_ref(), guild).await?;
+                        self.validate(&mut world, &kind, &config).await?;
                         ensure!(
                             matches!(kind, Kind::AutoRole)
                                 || row.get::<Option<i64>, _>("next_run").is_some(),
@@ -192,7 +193,7 @@ impl AutomationService {
             content,
             inactivity_seconds: inactivity,
         };
-        self.validate(guild, &kind, &config).await?;
+        self.validate(&mut world, &kind, &config).await?;
         let now = poise::serenity_prelude::Timestamp::now().unix_timestamp();
         let next = if matches!(kind, Kind::AutoRole) {
             None
@@ -241,8 +242,9 @@ impl AutomationService {
             json!({"id":id,"kind":kind,"enabled":true,"next_run_unix":next,"interval_seconds":interval,"notice":"Configured by the owner. Scheduled delivery is journaled and uncertain sends are not repeated."}),
         )
     }
-    async fn validate(&self, guild: u64, kind: &Kind, config: &Config) -> Result<()> {
-        let mut world = World::fetch(self.api.as_ref(), guild).await?;
+    /// Checks a rule against `world`, the server as fetched by the caller.
+    async fn validate(&self, world: &mut World, kind: &Kind, config: &Config) -> Result<()> {
+        let guild = world.id;
         if matches!(kind, Kind::AutoRole) {
             let role = discord::parse_id(
                 config
@@ -263,6 +265,9 @@ impl AutomationService {
     }
     pub async fn member_join(&self, member: &MemberJoin) -> Result<()> {
         let rows=sqlx::query("SELECT id,actor,config FROM automations WHERE guild_id=? AND kind='auto_role' AND enabled=1").bind(member.guild.to_string()).fetch_all(&self.store.pool).await?;
+        // Fetched for the first rule that runs and shared by the rest. A failed
+        // fetch fails only that rule; the next one tries again.
+        let mut world = None;
         for row in rows {
             let rule: String = row.get("id");
             let occurrence = format!("{}:{}", member.user, member.joined_at);
@@ -278,7 +283,7 @@ impl AutomationService {
                 continue;
             }
             let config: Config = serde_json::from_str(&row.get::<String, _>("config"))?;
-            let result=async {self.validate(member.guild,&Kind::AutoRole,&config).await?;self.jobs.submit_event(actor,"Owner-configured join auto-role",vec![Step{key:"assign".into(),tool:StepTool::ServerActions,action:json!({"action":"member_role","member":member.user.to_string(),"role":config.role.as_deref().unwrap_or(""),"remove":false})}]).await}.await;
+            let result=async {if world.is_none(){world=Some(World::fetch(self.api.as_ref(),member.guild).await?);}self.validate(world.as_mut().expect("fetched above"),&Kind::AutoRole,&config).await?;self.jobs.submit_event(actor,"Owner-configured join auto-role",vec![Step{key:"assign".into(),tool:StepTool::ServerActions,action:json!({"action":"member_role","member":member.user.to_string(),"role":config.role.as_deref().unwrap_or(""),"remove":false})}]).await}.await;
             let (status, detail) = match result {
                 Ok(data) => ("queued", data.to_string()),
                 Err(e) => ("failed", redact(&e.to_string(), &self.secrets)),
