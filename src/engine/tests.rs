@@ -825,6 +825,20 @@ async fn reset_clears_conversation_without_undoing_completed_actions() {
 }
 
 #[tokio::test]
+async fn full_event_dedupe_set_evicts_the_oldest_instead_of_ignoring_new_events() {
+    let (engine, _, _) = setup(vec![]).await;
+    for id in 0..EVENT_CAPACITY as u64 {
+        assert!(engine.claim_event(id).await);
+    }
+    let last = EVENT_CAPACITY as u64 - 1;
+    assert!(!engine.claim_event(last).await);
+    assert!(engine.claim_event(EVENT_CAPACITY as u64).await);
+    assert!(!engine.claim_event(EVENT_CAPACITY as u64).await);
+    assert!(!engine.claim_event(last).await);
+    assert!(!engine.claim_event(1).await);
+}
+
+#[tokio::test]
 async fn screenshot_invalid_discriminator_is_repaired_before_discord_execution() {
     let malformed = actions(vec![
         json!({"action":"server_actions","actions":[{"action":"member_role","member":"moi","role":"30","remove":false}]}),

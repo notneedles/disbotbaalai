@@ -43,6 +43,8 @@ const MEMBER: &str = "You are botai, a Discord assistant. The person writing is 
 
 /// Serialized size above which the oldest exchanges are dropped from conversation history.
 const HISTORY_CHAR_BUDGET: usize = 48_000;
+/// Most Discord event IDs remembered for deduplication; the oldest are evicted beyond this.
+const EVENT_CAPACITY: usize = 10_000;
 #[derive(Default, Debug)]
 pub struct Reply {
     pub text: String,
@@ -61,6 +63,8 @@ struct State {
     selected: HashMap<(u64, u64), u64>,
     rate: RateLimit,
     events: HashMap<u64, Instant>,
+    /// Claimed event IDs, oldest first, so expired or excess entries are dropped from the front.
+    event_order: VecDeque<(u64, Instant)>,
     exports: HashMap<Actor, Vec<String>>,
     generation: u64,
 }
@@ -243,13 +247,24 @@ impl Engine {
     pub async fn claim_event(&self, id: u64) -> bool {
         let mut state = self.state.lock().await;
         let now = Instant::now();
-        state
-            .events
-            .retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
-        if state.events.len() >= 10000 || state.events.contains_key(&id) {
+        while let Some(&(old, seen)) = state.event_order.front() {
+            if now.duration_since(seen) < Duration::from_secs(600) {
+                break;
+            }
+            state.event_order.pop_front();
+            state.events.remove(&old);
+        }
+        if state.events.contains_key(&id) {
             return false;
         }
+        while state.events.len() >= EVENT_CAPACITY {
+            let Some((old, _)) = state.event_order.pop_front() else {
+                break;
+            };
+            state.events.remove(&old);
+        }
         state.events.insert(id, now);
+        state.event_order.push_back((id, now));
         true
     }
     pub async fn reset(&self, actor: Actor) {
