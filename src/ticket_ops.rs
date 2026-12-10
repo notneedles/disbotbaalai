@@ -196,6 +196,16 @@ pub async fn command(
                     message["author"]["id"].as_str().unwrap_or(""),
                     message["content"].as_str().unwrap_or("")
                 ));
+                fn text_displays(components: &Value, text: &mut String) {
+                    for component in components.as_array().into_iter().flatten() {
+                        if component["type"] == 10 {
+                            text.push_str(component["content"].as_str().unwrap_or(""));
+                            text.push('\n');
+                        }
+                        text_displays(&component["components"], text);
+                    }
+                }
+                text_displays(&message["components"], &mut text);
                 for embed in message["embeds"].as_array().into_iter().flatten() {
                     text.push_str(&format!(
                         "Embed: {}\n{}\n",

@@ -648,6 +648,27 @@ async fn transcripts_are_real_bounded_pages_redacted_and_scoped() {
     assert!(api.writes.lock().await.is_empty());
 }
 #[tokio::test]
+async fn transcripts_include_components_v2_text_displays() {
+    let (store, api, _) = fixture().await;
+    ticket_fixture(&store).await;
+    api.get_values.lock().await.insert("/channels/50/messages?limit=1".into(),json!([{"id":"103","channel_id":"50","author":{"id":"9","username":"bot"},"content":"","flags":32768,"components":[{"type":17,"components":[{"type":9,"components":[{"type":10,"content":"## Welcome to support"}],"accessory":{"type":11,"media":{"url":"https://example.com/a.png"}}},{"type":10,"content":"Describe your issue"},{"type":14},{"type":1,"components":[{"type":2,"style":4,"label":"Close","custom_id":"close"}]}]}]}]));
+    let data = ticket_ops::command(
+        &store,
+        api.as_ref(),
+        actor(),
+        args(json!({"operation":"transcript","ticket_id":"ticket","limit":1})),
+        &[],
+    )
+    .await
+    .unwrap();
+    let text: String = sqlx::query_scalar("SELECT content FROM ticket_exports WHERE id=?")
+        .bind(data["export_id"].as_str().unwrap())
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert!(text.contains("## Welcome to support\nDescribe your issue\n"));
+}
+#[tokio::test]
 async fn optional_rules_are_persistent_owner_only_and_send_at_most_once() {
     let (store, api, jobs) = fixture().await;
     let rules = AutomationService::new(store.clone(), jobs.clone(), api.clone(), vec![]);
