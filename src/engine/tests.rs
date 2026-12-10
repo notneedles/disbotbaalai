@@ -524,6 +524,22 @@ async fn history_is_bounded_and_requests_stop_after_eight_rounds() {
         20
     );
 }
+#[test]
+fn oversized_multibyte_tool_results_are_truncated_within_the_byte_limit() {
+    let original = json!({"names": "é".repeat(12500)});
+    let text = serde_json::to_string(&original).unwrap();
+    let bounded = bounded_json(original);
+    let serialized = serde_json::to_string(&bounded).unwrap();
+    assert_eq!(bounded["truncated"], true);
+    assert!(
+        serialized.len() <= 20000 + 200,
+        "{} bytes",
+        serialized.len()
+    );
+    let data = bounded["data"].as_str().unwrap();
+    assert!(!data.is_empty() && data.len() < text.len() && text.starts_with(data));
+    assert_eq!(serde_json::from_str::<Value>(&serialized).unwrap(), bounded);
+}
 #[tokio::test]
 async fn multiple_tool_calls_are_rejected_before_any_execution() {
     let mut response = actions(vec![create("one")]);

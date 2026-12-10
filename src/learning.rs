@@ -324,7 +324,9 @@ impl CapabilityLearner {
                 _ => bail!("Unknown capability-builder tool; no action was executed."),
             };
             let text = self.clean(&serde_json::to_string(&output)?);
-            messages.push(json!({"role":"tool","tool_call_id":call_id,"content":if text.len()>30000 {json!({"truncated":true,"data":text.chars().take(18000).collect::<String>(),"notice":"Request a narrower source section."}).to_string()} else {text}}));
+            messages.push(
+                json!({"role":"tool","tool_call_id":call_id,"content":bounded_tool_content(text)}),
+            );
         }
         bail!(
             "Capability builder reached its 24-round limit without submitting code. No further work was attempted."
@@ -451,6 +453,14 @@ impl CapabilityLearner {
         }
         self.status(actor, LearningStatus { id: Some(args.id) })
             .await
+    }
+}
+
+fn bounded_tool_content(text: String) -> String {
+    if text.len() > 30000 {
+        json!({"truncated":true,"data":&text[..text.floor_char_boundary(18000)],"notice":"Request a narrower source section."}).to_string()
+    } else {
+        text
     }
 }
 

@@ -1431,7 +1431,7 @@ fn bounded_json(value: Value) -> Value {
     if text.len() <= 24000 {
         value
     } else {
-        json!({"truncated":true,"data":truncate(&text,20000),"notice":"Request a narrower inspection for complete details."})
+        json!({"truncated":true,"data":&text[..text.floor_char_boundary(20000)],"notice":"Request a narrower inspection for complete details."})
     }
 }
 
