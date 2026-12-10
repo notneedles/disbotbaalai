@@ -94,8 +94,20 @@ impl LanguageModel for Anthropic {
             .await;
         let response = match response {
             Ok(response) => response,
-            Err(_) => {
-                self.settle(reservation.as_deref(), None, false).await?;
+            Err(error) => {
+                // A failed connection never sent the request, so nothing can be billed.
+                let unsent = error.is_connect();
+                let kind = if unsent {
+                    "connect"
+                } else if error.is_timeout() {
+                    "timeout"
+                } else if error.is_body() {
+                    "body"
+                } else {
+                    "request"
+                };
+                tracing::warn!(kind, unsent, "Claude request failed without a response");
+                self.settle(reservation.as_deref(), None, unsent).await?;
                 anyhow::bail!(
                     "Claude request failed or timed out. No model fallback was attempted."
                 )
