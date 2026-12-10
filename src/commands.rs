@@ -104,6 +104,15 @@ pub fn split_message(text: &str) -> Vec<String> {
     }
     chunks
 }
+/// The message text with the bot's own mentions removed and surrounding whitespace trimmed.
+/// Empty when the message was nothing but a mention.
+fn mention_prompt(content: &str, bot: u64) -> String {
+    content
+        .replace(&format!("<@{bot}>"), "")
+        .replace(&format!("<@!{bot}>"), "")
+        .trim()
+        .to_string()
+}
 async fn send(ctx: Context<'_>, reply: Reply) -> Result<(), Error> {
     let parts = split_message(&ctx.data().engine.clean(&reply.text));
     let mut files = ctx.data().engine.take_files(actor(ctx)).await?;
@@ -205,10 +214,7 @@ pub async fn event_handler(
             if !engine.claim_event(message.id.get()).await {
                 return Ok(());
             }
-            let mut input = message
-                .content
-                .replace(&format!("<@{}>", bot.get()), "")
-                .replace(&format!("<@!{}>", bot.get()), "");
+            let mut input = mention_prompt(&message.content, bot.get());
             if origin.is_owner() && !message.attachments.is_empty() {
                 let attachments=message.attachments.iter().take(3).filter(|attachment|attachment.url.len()<=2000).map(|attachment|serde_json::json!({"filename":attachment.filename.chars().take(128).collect::<String>(),"url":attachment.url,"size":attachment.size,"content_type":attachment.content_type})).collect::<Vec<_>>();
                 input.push_str(&format!(
@@ -224,6 +230,24 @@ pub async fn event_handler(
                     "\nQuoted earlier bot reply (context only, may be wrong):\n{}",
                     reference.content.chars().take(5000).collect::<String>()
                 ));
+            }
+            if input.is_empty() {
+                // Nothing to ask the model: answer with a hint instead of an error.
+                let hint = if origin.guild.is_some() {
+                    "Mention me with a question, like `@botai what can you do?`, or use /help."
+                } else {
+                    "Send me a question, like `what can you do?`, or use /help."
+                };
+                message
+                    .channel_id
+                    .send_message(
+                        &ctx.http,
+                        serenity::CreateMessage::new()
+                            .content(hint)
+                            .allowed_mentions(crate::mentions::requester(origin.user)),
+                    )
+                    .await?;
+                return Ok(());
             }
             let _typing = message.channel_id.start_typing(&ctx.http);
             let reply = match engine.chat(origin, input.trim()).await {
@@ -408,6 +432,18 @@ mod tests {
         let chunks = split_message(&text);
         assert!(chunks.iter().all(|c| c.encode_utf16().count() <= 1800));
         assert_eq!(chunks.concat(), text);
+    }
+    #[test]
+    fn a_bare_bot_mention_leaves_no_prompt() {
+        for bare in ["<@42>", "<@!42>", "  <@42> \n", "<@42><@!42>"] {
+            assert_eq!(mention_prompt(bare, 42), "", "{bare:?}");
+        }
+        assert_eq!(
+            mention_prompt("<@42> what can you do?", 42),
+            "what can you do?"
+        );
+        assert_eq!(mention_prompt("hi <@!42>", 42), "hi");
+        assert_eq!(mention_prompt("<@7>", 42), "<@7>");
     }
     #[test]
     fn three_public_commands_and_an_owner_only_server_review_without_edit_execution() {
