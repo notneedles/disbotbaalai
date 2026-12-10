@@ -206,8 +206,6 @@ pub(super) async fn prepare(
         }
         Action::DeleteEvent { event_id } => {
             let id = discord::parse_id(&event_id)?;
-            let current = entity(w, api, Entity::Event, id).await?;
-            permissions(w, &current, false)?;
             guard(p, ExtendedGuard::EventPermission { id });
             write(
                 p,
