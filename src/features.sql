@@ -83,4 +83,9 @@ CREATE INDEX IF NOT EXISTS management_job_notify ON management_jobs(notify,statu
 CREATE INDEX IF NOT EXISTS outbox_status ON notification_outbox(status,created_at);
 CREATE INDEX IF NOT EXISTS automation_due ON automations(enabled,next_run);
 CREATE INDEX IF NOT EXISTS ticket_channel ON tickets(channel_id,status);
+CREATE INDEX IF NOT EXISTS ticket_guild ON tickets(guild_id,created_at);
+CREATE INDEX IF NOT EXISTS management_job_guild ON management_jobs(guild_id,created_at);
+CREATE INDEX IF NOT EXISTS snapshot_guild ON configuration_snapshots(guild_id,created_at);
+CREATE INDEX IF NOT EXISTS snapshot_job_step ON configuration_snapshots(job_id,step);
+CREATE INDEX IF NOT EXISTS capability_job_requester ON capability_jobs(requester,created_at);
 CREATE TABLE IF NOT EXISTS panel_replies (id TEXT PRIMARY KEY,owner_id TEXT NOT NULL,guild_id TEXT NOT NULL,channel_id TEXT NOT NULL,reply TEXT NOT NULL);

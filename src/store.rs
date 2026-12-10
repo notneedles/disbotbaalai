@@ -310,6 +310,46 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
     #[tokio::test]
+    async fn queries_on_growing_tables_use_an_index() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        // Query shapes copied from tickets.rs, jobs.rs and snapshots.rs: these
+        // tables only grow, so a full scan gets slower forever.
+        for (alias, query) in [
+            (
+                "tickets",
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM tickets WHERE guild_id=? AND requester=? AND created_at>unixepoch()-60",
+            ),
+            (
+                "j",
+                "EXPLAIN QUERY PLAN SELECT j.id,j.name,j.status,j.detail,COUNT(s.ordinal) total,COALESCE(SUM(s.status='succeeded'),0) completed FROM management_jobs j LEFT JOIN management_steps s ON s.job_id=j.id WHERE j.guild_id=? GROUP BY j.id ORDER BY j.created_at DESC LIMIT 15",
+            ),
+            (
+                "configuration_snapshots",
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM configuration_snapshots WHERE job_id=? AND step=?",
+            ),
+        ] {
+            let mut plan_query = sqlx::query(query);
+            for _ in 0..query.matches('?').count() {
+                plan_query = plan_query.bind("1");
+            }
+            let plan: Vec<String> = plan_query
+                .fetch_all(&store.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .collect();
+            let step = plan
+                .iter()
+                .find(|detail| detail.split(' ').nth(1) == Some(alias))
+                .unwrap_or_else(|| panic!("{alias} missing from plan {plan:?}"));
+            assert!(
+                step.starts_with(&format!("SEARCH {alias} USING ")) && step.contains(" INDEX "),
+                "{query} does not use an index: {plan:?}"
+            );
+        }
+    }
+    #[tokio::test]
     async fn lessons_and_workflows_are_scoped_and_persist() {
         let path = std::env::temp_dir().join(format!("botai-{}.db", uuid::Uuid::new_v4()));
         let url = format!("sqlite://{}", path.display());
