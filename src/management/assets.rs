@@ -149,8 +149,13 @@ fn emoji_name(name: &str) -> Result<()> {
 fn webhook_name(name: &str) -> Result<()> {
     text(name, 80, "Webhook name")?;
     ensure!(
-        name.chars().count() >= 2 && !name.chars().any(char::is_control),
-        "Webhook names require 2–80 visible characters."
+        !name.chars().any(char::is_control),
+        "Webhook names require 1–80 visible characters."
+    );
+    let lower = name.to_lowercase();
+    ensure!(
+        !lower.contains("clyde") && !lower.contains("discord"),
+        "Webhook names cannot contain \"clyde\" or \"discord\"."
     );
     Ok(())
 }

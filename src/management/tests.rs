@@ -931,6 +931,30 @@ async fn server_settings_accept_only_discord_locales() {
     }
 }
 #[tokio::test]
+async fn webhook_names_follow_discord_length_and_reserved_word_rules() {
+    let api = api().await;
+    let long = "a".repeat(81);
+    for name in ["My Discord Hook", "clydebot", long.as_str()] {
+        for action in [
+            json!({"action":"create_webhook","channel":"50","name":name}),
+            json!({"action":"edit_webhook","webhook_id":"500","name":name}),
+        ] {
+            assert!(
+                prepare_json(&api, action).await.is_err(),
+                "{name:?} accepted"
+            );
+        }
+    }
+    assert!(api.inner.writes.lock().await.is_empty());
+    for action in [
+        json!({"action":"create_webhook","channel":"50","name":"A"}),
+        json!({"action":"edit_webhook","webhook_id":"500","name":"A"}),
+    ] {
+        let prepared = prepare_json(&api, action).await.unwrap();
+        assert_eq!(prepared.operations[0].body.as_ref().unwrap()["name"], "A");
+    }
+}
+#[tokio::test]
 async fn management_preflight_is_atomic_and_execution_stops_after_first_failed_mutation() {
     let api = api().await;
     let bot = engine(
