@@ -104,6 +104,7 @@ impl AutomationService {
                         .await?;
                 }
                 Operation::Enable | Operation::Disable => {
+                    let mut moved = None;
                     if matches!(args.operation, Operation::Enable) {
                         // A rule runs as the owner who saved it. Any current
                         // owner may show, disable or delete a rule, but only one
@@ -118,9 +119,23 @@ impl AutomationService {
                                 || row.get::<Option<i64>, _>("next_run").is_some(),
                             "Completed one-shot reminders need a new schedule"
                         );
+                        // Occurrences missed while the rule was off are skipped,
+                        // not delivered late on the next tick.
+                        let now = poise::serenity_prelude::Timestamp::now().unix_timestamp();
+                        if !row.get::<bool, _>("enabled")
+                            && let Some(due) = row
+                                .get::<Option<i64>, _>("next_run")
+                                .filter(|due| *due < now)
+                        {
+                            let interval = row.get::<Option<i64>, _>("interval_seconds").ok_or_else(|| {
+                                anyhow::anyhow!("This reminder's time passed while it was off; save a new one with a future start_at")
+                            })?;
+                            moved = Some(next_slot(due, now, interval));
+                        }
                     }
-                    sqlx::query("UPDATE automations SET enabled=? WHERE id=? AND guild_id=?")
+                    sqlx::query("UPDATE automations SET enabled=?,next_run=COALESCE(?,next_run) WHERE id=? AND guild_id=?")
                         .bind(matches!(args.operation, Operation::Enable))
+                        .bind(moved)
                         .bind(id)
                         .bind(guild.to_string())
                         .execute(&self.store.pool)
@@ -307,8 +322,7 @@ impl AutomationService {
                 Kind::TicketAlert | Kind::AutoRole => None,
             };
             let interval: Option<i64> = row.get("interval_seconds");
-            let next =
-                interval.map(|interval| due + ((now - due).max(0) / interval + 1) * interval);
+            let next = interval.map(|interval| next_slot(due, now, interval));
             let mut tx = self.store.pool.begin().await?;
             let claim=sqlx::query("INSERT OR IGNORE INTO automation_runs(automation_id,occurrence,status) SELECT ?,?,'queued' WHERE EXISTS(SELECT 1 FROM automations WHERE id=? AND enabled=1 AND next_run=?)").bind(&id).bind(due.to_string()).bind(&id).bind(due).execute(&mut *tx).await?;
             if claim.rows_affected() == 1 {
@@ -375,6 +389,12 @@ impl AutomationService {
             "Server {guild} — last 24 hours\nWelcome deliveries: {joins}\nOpen unresolved tickets: {tickets} ({unassigned} unassigned, {urgent} urgent)\nManagement jobs: {completed} completed, {attention} need attention\nAsk for ticket lists or job status for details. No AI call was used for this report."
         ))
     }
+}
+
+/// The first occurrence of a recurring rule after `now`, counting from an
+/// occurrence `due` at or before it.
+fn next_slot(due: i64, now: i64, interval: i64) -> i64 {
+    due + ((now - due).max(0) / interval + 1) * interval
 }
 
 /// The owner a saved rule runs as, which must still be an owner of this server.

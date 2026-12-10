@@ -1228,3 +1228,60 @@ async fn a_former_owners_rule_is_turned_off_without_blocking_other_rules() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn re_enabled_rules_skip_occurrences_missed_while_off() {
+    let (store, api, jobs) = fixture().await;
+    let rules = AutomationService::new(store.clone(), jobs, api, vec![]);
+    let when = poise::serenity_prelude::Timestamp::now().to_string();
+    let mut ids = Vec::new();
+    for interval in [Some(3600), None] {
+        let saved = rules
+            .command(
+                actor(),
+                args(json!({"operation":"save","name":"Weekly","kind":"reminder","content":"Check tickets","start_at":when,"interval_seconds":interval})),
+            )
+            .await
+            .unwrap();
+        let id = saved["id"].as_str().unwrap().to_string();
+        rules
+            .command(actor(), args(json!({"operation":"disable","id":id})))
+            .await
+            .unwrap();
+        // The rule was off for a week, so its stored occurrence is long past.
+        sqlx::query("UPDATE automations SET next_run=next_run-604800 WHERE id=?")
+            .bind(&id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    rules
+        .command(actor(), args(json!({"operation":"enable","id":ids[0]})))
+        .await
+        .unwrap();
+    let error = rules
+        .command(actor(), args(json!({"operation":"enable","id":ids[1]})))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("start_at"), "{error}");
+    rules.tick().await.unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        0
+    );
+    let now = poise::serenity_prelude::Timestamp::now().unix_timestamp();
+    let (next, enabled): (i64, bool) =
+        sqlx::query_as("SELECT next_run,enabled FROM automations WHERE id=?")
+            .bind(&ids[0])
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert!(enabled && next > now && next <= now + 3600);
+    let enabled: bool = sqlx::query_scalar("SELECT enabled FROM automations WHERE id=?")
+        .bind(&ids[1])
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert!(!enabled);
+}
