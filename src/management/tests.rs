@@ -338,6 +338,52 @@ async fn cloning_drops_overwrites_of_departed_members_but_fails_on_other_lookup_
     assert!(prepare_json(&api, clone).await.is_err());
 }
 #[tokio::test]
+async fn manage_permissions_overwrites_need_administrator_or_an_explicit_channel_overwrite() {
+    let api = api().await;
+    // Server-wide Manage Roles is not enough for Discord to accept MANAGE_ROLES
+    // inside a channel overwrite.
+    api.inner
+        .permissions
+        .store(VIEW | MANAGE_CHANNELS | MANAGE_ROLES, Ordering::Relaxed);
+    let moderators = json!({"id":"30","type":0,"allow":MANAGE_ROLES.to_string(),"deny":"0"});
+    {
+        let mut channels = api.inner.channels.lock().await;
+        channels[0]["parent_id"] = json!("60");
+        channels[0]["permission_overwrites"] = json!([moderators]);
+        channels[1]["permission_overwrites"] = json!([moderators]);
+    }
+    let clone = json!({"action":"clone_channel","channel":"50","name":"general-copy"});
+    let sync = json!({"action":"sync_permissions","channel":"50"});
+    let overwrite = || {
+        serde_json::from_value::<tools::Action>(json!({"action":"permission_overwrite","channel":"50","target":"30","kind":"role","allow":MANAGE_ROLES.to_string(),"remove":false})).unwrap()
+    };
+    for error in [
+        prepare_json(&api, clone.clone()).await.unwrap_err(),
+        prepare_json(&api, sync.clone()).await.unwrap_err(),
+        tools::prepare(owner(), api.as_ref(), overwrite())
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("Manage Permissions"), "{error}");
+    }
+    // The bot's own Manage Permissions overwrite in the channel lifts the rule
+    // there, but a channel that does not exist yet has no such overwrite.
+    api.inner.channels.lock().await[0]["permission_overwrites"] = json!([
+        moderators,
+        {"id":"20","type":0,"allow":MANAGE_ROLES.to_string(),"deny":"0"}
+    ]);
+    prepare_json(&api, sync).await.unwrap();
+    tools::prepare(owner(), api.as_ref(), overwrite())
+        .await
+        .unwrap();
+    assert!(prepare_json(&api, clone.clone()).await.is_err());
+    api.inner
+        .permissions
+        .store(crate::discord::ADMIN, Ordering::Relaxed);
+    prepare_json(&api, clone).await.unwrap();
+    assert!(api.inner.writes.lock().await.is_empty());
+}
+#[tokio::test]
 async fn voice_operations_use_channel_permissions_and_do_not_apply_nickname_hierarchy_checks() {
     let api = api().await;
     api.inner

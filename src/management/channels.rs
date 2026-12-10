@@ -79,7 +79,7 @@ pub(super) async fn prepare(
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let dropped = validate_overwrites(p, w, api, &mut overwrites).await?;
+            let dropped = validate_overwrites(p, w, api, None, &mut overwrites).await?;
             body["permission_overwrites"] = json!(overwrites);
             let parent = if let Some(parent) = parent {
                 Some(w.channel_id(&parent)?)
@@ -182,7 +182,7 @@ pub(super) async fn prepare(
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let dropped = validate_overwrites(p, w, api, &mut overwrites).await?;
+            let dropped = validate_overwrites(p, w, api, Some(channel), &mut overwrites).await?;
             guard(
                 p,
                 ExtendedGuard::Settings {
@@ -930,6 +930,7 @@ async fn validate_overwrites(
     p: &mut Prepared,
     w: &World,
     api: &dyn DiscordApi,
+    channel: Option<u64>,
     overwrites: &mut Vec<Value>,
 ) -> Result<usize> {
     let total = overwrites.len();
@@ -953,7 +954,8 @@ async fn validate_overwrites(
                 Err(error) => return Err(error),
             }
         }
-        p.guards.push(Guard::Grant(
+        p.guards.push(Guard::OverwriteGrant(
+            channel,
             bits(&overwrite["allow"])? | bits(&overwrite["deny"])?,
         ));
         kept.push(overwrite);

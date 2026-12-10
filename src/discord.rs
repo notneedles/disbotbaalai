@@ -424,11 +424,19 @@ impl World {
         if let Some(channel) = channel {
             self.channel(channel)?;
         }
-        let mut permissions = self.base_permissions()?;
+        let permissions = self.base_permissions()?;
         if permissions == u64::MAX || channel.is_none() {
             return Ok(permissions);
         }
-        let channel = self.channel(channel.expect("checked"))?;
+        self.apply_overwrites(permissions, self.channel(channel.expect("checked"))?)
+    }
+    /// Permissions the bot gets from the channel's own overwrites alone. Discord
+    /// lets a bot without Administrator allow or deny Manage Permissions
+    /// (MANAGE_ROLES) in an overwrite only when one of these grants it.
+    pub fn overwrite_permissions(&self, channel: u64) -> Result<u64> {
+        self.apply_overwrites(0, self.channel(channel)?)
+    }
+    fn apply_overwrites(&self, mut permissions: u64, channel: &Value) -> Result<u64> {
         let overwrites = channel["permission_overwrites"]
             .as_array()
             .cloned()
