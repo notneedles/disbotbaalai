@@ -80,16 +80,23 @@ impl DiscordRest {
         reason: Option<&str>,
         sent: &AtomicBool,
     ) -> Result<Value> {
-        ensure!(self.bot_id() != 0, "Discord connection is not ready.");
+        ensure!(
+            self.bot_id() != 0,
+            DiscordNotSent::new("Discord connection is not ready.")
+        );
         // One shared gate also covers global limits. Hold it until headers/body
         // have been processed, so concurrent calls cannot pass a new cooldown.
         let mut next = self.next_request.lock().await;
+        // Every error before `sent` is set, or after only 429 rejections, is a
+        // `DiscordNotSent`: Discord applies nothing when it answers 429.
         for attempt in 0..3 {
             let wait = next.saturating_duration_since(Instant::now());
             ensure!(
                 wait <= Duration::from_secs(60),
-                "Discord rate limit requires waiting {:.1} seconds. No request was sent or retried before the cooldown.",
-                wait.as_secs_f64()
+                DiscordNotSent::new(format!(
+                    "Discord rate limit requires waiting {:.1} seconds. No request was sent or retried before the cooldown.",
+                    wait.as_secs_f64()
+                ))
             );
             tokio::time::sleep_until(tokio::time::Instant::from_std(*next)).await;
             *next = Instant::now() + self.pacing;
@@ -138,19 +145,23 @@ impl DiscordRest {
                 let body_wait = data["retry_after"].as_f64().and_then(valid_seconds);
                 let delay = [retry, reset, body_wait].into_iter().flatten().max();
                 let Some(delay) = delay else {
-                    bail!(
+                    bail!(DiscordNotSent::new(
                         "Discord returned HTTP 429 without a valid retry delay. Nothing was automatically retried."
-                    );
+                    ));
                 };
                 *next = Instant::now() + delay + Duration::from_millis(50);
                 ensure!(
                     attempt < 2,
-                    "Discord returned HTTP 429 after three attempts. The rejected request was not applied; processing stopped."
+                    DiscordNotSent::new(
+                        "Discord returned HTTP 429 after three attempts. The rejected request was not applied; processing stopped."
+                    )
                 );
                 ensure!(
                     delay <= Duration::from_secs(60),
-                    "Discord returned HTTP 429 and requires {:.1} seconds of cooldown. Processing stopped without retrying early.",
-                    delay.as_secs_f64()
+                    DiscordNotSent::new(format!(
+                        "Discord returned HTTP 429 and requires {:.1} seconds of cooldown. Processing stopped without retrying early.",
+                        delay.as_secs_f64()
+                    ))
                 );
                 tracing::warn!(
                     attempt = attempt + 1,
@@ -211,7 +222,7 @@ impl DiscordRest {
         // an unknown outcome once a request may actually have reached Discord.
         let sent = AtomicBool::new(false);
         tokio::time::timeout(self.budget,self.request(method,path,body,reason,&sent)).await
-            .map_err(|_|if sent.load(Ordering::Relaxed){anyhow::anyhow!("Discord request exceeded its time budget; the outcome may be unknown. No uncertain request was retried.")}else{DiscordNotSent.into()})?
+            .map_err(|_|if sent.load(Ordering::Relaxed){anyhow::anyhow!("Discord request exceeded its time budget; the outcome may be unknown. No uncertain request was retried.")}else{DiscordNotSent::budget().into()})?
     }
 }
 

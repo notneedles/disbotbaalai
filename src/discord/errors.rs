@@ -89,16 +89,24 @@ impl fmt::Display for DiscordHttpError {
 }
 impl std::error::Error for DiscordHttpError {}
 
-/// The time budget ran out while waiting for the rate-limit queue or a
-/// cooldown, before any attempt was handed to the HTTP client.
-#[derive(Clone, Copy, Debug)]
-pub struct DiscordNotSent;
+/// Discord definitely applied nothing: the request was refused before any
+/// attempt was handed to the HTTP client (not ready, a cooldown too long, or
+/// the time budget ran out in the queue), or every attempt got HTTP 429.
+#[derive(Clone, Debug)]
+pub struct DiscordNotSent(String);
+impl DiscordNotSent {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+    pub(crate) fn budget() -> Self {
+        Self::new(
+            "Discord request exceeded its time budget while waiting for the rate limit. It was never sent, so nothing was applied.",
+        )
+    }
+}
 impl fmt::Display for DiscordNotSent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Discord request exceeded its time budget while waiting for the rate limit. It was never sent, so nothing was applied."
-        )
+        f.write_str(&self.0)
     }
 }
 impl std::error::Error for DiscordNotSent {}
