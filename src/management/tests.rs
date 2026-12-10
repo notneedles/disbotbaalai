@@ -227,6 +227,52 @@ async fn cloning_copies_supported_settings_without_messages_and_resolves_parent(
     );
 }
 #[tokio::test]
+async fn cloning_drops_overwrites_of_departed_members_but_fails_on_other_lookup_errors() {
+    let api = api().await;
+    api.inner.channels.lock().await[0]["permission_overwrites"] = json!([
+        {"id":"10","type":0,"allow":"0","deny":VIEW.to_string()},
+        {"id":"2","type":1,"allow":VIEW.to_string(),"deny":"0"},
+        {"id":"77","type":1,"allow":VIEW.to_string(),"deny":"0"},
+    ]);
+    let lookup_error = |status, code| {
+        crate::discord::DiscordHttpError::new(
+            status,
+            Method::GET,
+            "/guilds/10/members/77",
+            &json!({"code":code,"message":"Rejected"}),
+            &[],
+        )
+    };
+    api.inner
+        .get_errors
+        .lock()
+        .await
+        .insert("/guilds/10/members/77".into(), lookup_error(404, 10007));
+    let clone = json!({"action":"clone_channel","channel":"50","name":"general-copy"});
+    let prepared = prepare_json(&api, clone.clone()).await.unwrap();
+    let body = prepared.operations[0].body.as_ref().unwrap();
+    let ids: Vec<_> = body["permission_overwrites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|overwrite| overwrite["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["10", "2"]);
+    assert!(
+        prepared
+            .summary
+            .contains("dropped 1 overwrite for a member who left the server"),
+        "{}",
+        prepared.summary
+    );
+    api.inner
+        .get_errors
+        .lock()
+        .await
+        .insert("/guilds/10/members/77".into(), lookup_error(403, 50013));
+    assert!(prepare_json(&api, clone).await.is_err());
+}
+#[tokio::test]
 async fn voice_operations_use_channel_permissions_and_do_not_apply_nickname_hierarchy_checks() {
     let api = api().await;
     api.inner
