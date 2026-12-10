@@ -737,3 +737,50 @@ async fn administrator_granted_through_everyone_can_close_a_ticket() {
         "Ticket fermé."
     );
 }
+
+#[tokio::test]
+async fn administrator_granted_through_everyone_can_claim_a_ticket() {
+    let (service, api) = setup().await;
+    let output = service.panel(owner(), panel()).await.unwrap();
+    let custom = format!(
+        "botai:ticket:select:{}",
+        output["panel_id"].as_str().unwrap()
+    );
+    service
+        .interact(member(), 88, &custom, &["0".into()])
+        .await
+        .unwrap();
+    let claim = api.writes.lock().await[2].2.as_ref().unwrap()["components"][0]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|button| {
+            button["custom_id"]
+                .as_str()
+                .filter(|id| id.contains("claim:"))
+        })
+        .unwrap()
+        .to_owned();
+    let other = Actor {
+        user: 3,
+        channel: 88,
+        guild: Some(10),
+    };
+    assert!(service.interact(other, 88, &claim, &[]).await.is_err());
+    let mut roles = api
+        .call(Method::GET, "/guilds/10/roles", None)
+        .await
+        .unwrap();
+    roles[0]["permissions"] = json!(ADMIN.to_string());
+    api.get_values
+        .lock()
+        .await
+        .insert("/guilds/10/roles".into(), roles);
+    assert!(
+        service
+            .interact(other, 88, &claim, &[])
+            .await
+            .unwrap()
+            .starts_with("Ticket pris en charge.")
+    );
+}
