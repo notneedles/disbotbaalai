@@ -324,6 +324,25 @@ async fn direct_batch_stops_at_first_failure_without_retry() {
 }
 
 #[tokio::test]
+async fn batch_preparation_fetches_the_server_once() {
+    // The last action fails preparation, so nothing executes and every read
+    // below comes from preparing the batch.
+    let (engine, api, _) = setup(vec![actions(vec![
+        create("one"),
+        create("two"),
+        create("three"),
+        json!({"action":"delete_role","role":"40"}),
+    ])])
+    .await;
+    let reply = engine.chat(owner(), "Create three channels").await.unwrap();
+    assert!(reply.text.contains("highest role"));
+    assert!(api.writes.lock().await.is_empty());
+    let paths = api.get_paths.lock().await;
+    assert_eq!(paths.iter().filter(|p| *p == "/guilds/10").count(), 1);
+    assert_eq!(paths.iter().filter(|p| *p == "/guilds/10/roles").count(), 1);
+}
+
+#[tokio::test]
 async fn direct_purge_preserves_prepared_message_ids() {
     let (engine, api, _) = setup(vec![]).await;
     let action =

@@ -317,6 +317,7 @@ pub const CHANGE_NICKNAME: u64 = 1 << 26;
 pub const MANAGE_NICKNAMES: u64 = 1 << 27;
 pub const MODERATE_MEMBERS: u64 = 1 << 40;
 
+#[derive(Clone)]
 pub struct World {
     pub id: u64,
     pub guild: Value,

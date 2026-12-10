@@ -247,12 +247,19 @@ impl Prepared {
 }
 
 pub async fn prepare(actor: Actor, api: &dyn DiscordApi, action: Action) -> Result<Prepared> {
+    let world = owner_world(actor, api).await?;
+    build(actor, api, world, action).await
+}
+
+/// The owner's selected server, as `prepare` checks it against. A batch
+/// fetches it once and gives each action its own copy, since nothing is
+/// written until the whole batch is prepared.
+pub(crate) async fn owner_world(actor: Actor, api: &dyn DiscordApi) -> Result<World> {
     actor.require_owner()?;
     let guild = actor.guild.ok_or_else(|| {
         anyhow::anyhow!("Select a server by name or ID before managing it from DMs.")
     })?;
-    let world = World::fetch(api, guild).await?;
-    build(actor, api, world, action).await
+    World::fetch(api, guild).await
 }
 
 /// Turn one action into Discord requests, checked against the bot's own

@@ -1055,9 +1055,12 @@ impl Engine {
                     !args.actions.is_empty() && args.actions.len() <= 25,
                     "Supply 1–25 server actions."
                 );
+                let world = tools::owner_world(effective, self.api.as_ref())
+                    .await
+                    .context(ToolPreflight)?;
                 let mut batch = Vec::new();
                 for action in args.actions {
-                    batch.push(tools::prepare(effective, self.api.as_ref(), action).await.context(ToolPreflight)?);
+                    batch.push(tools::build(effective, self.api.as_ref(), world.clone(), action).await.context(ToolPreflight)?);
                 }
                 let writes = batch.iter().filter(|a| a.mutates()).count();
                 *mutations += writes;
