@@ -53,32 +53,8 @@ impl LanguageModel for Anthropic {
         let _request = self.concurrent.try_acquire().map_err(|_| {
             anyhow::anyhow!("Four AI requests are already running. Try again shortly.")
         })?;
-        let max_tokens = if tools.iter().any(|tool| {
-            matches!(
-                tool["function"]["name"].as_str(),
-                Some("update_code" | "submit_repair")
-            )
-        }) {
-            49152
-        } else {
-            32768
-        };
-        let (mut system, messages) = request_messages(messages)?;
-        if let Some(first) = system.first_mut() {
-            // Every caller's first system message is its fixed prompt: cache it with the tools.
-            first["cache_control"] = json!({"type":"ephemeral"});
-        }
-        // Adaptive thinking is this model's only thinking mode; effort sets its depth.
-        let mut body = json!({"model":MODEL,"max_tokens":max_tokens,"messages":messages,"thinking":{"type":"adaptive"},"output_config":{"effort":EFFORT}});
-        if !system.is_empty() {
-            body["system"] = json!(system);
-        }
-        if !tools.is_empty() {
-            body["tools"] = json!(request_tools(tools)?);
-            body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
-            // Later rounds of a tool loop reread the growing conversation from the cache.
-            body["cache_control"] = json!({"type":"ephemeral"});
-        }
+        let body = request_body(messages, tools)?;
+        let max_tokens = body["max_tokens"].as_u64().unwrap_or_default();
         let reservation = if let Some(budget) = &self.budget {
             Some(budget.reserve(max_tokens).await?)
         } else {
@@ -150,6 +126,7 @@ impl LanguageModel for Anthropic {
                 input_tokens = usage["input_tokens"].as_u64(),
                 output_tokens = usage["output_tokens"].as_u64(),
                 cache_read_tokens = usage["cache_read_input_tokens"].as_u64(),
+                cache_creation_tokens = usage["cache_creation_input_tokens"].as_u64(),
                 thinking_tokens = usage["output_tokens_details"]["thinking_tokens"].as_u64(),
                 "Claude token usage"
             );
@@ -164,6 +141,51 @@ impl LanguageModel for Anthropic {
         );
         assistant_message(&response)
     }
+}
+
+// The cache prefix is tools, then system, then messages: only fixed text may go in system.
+pub(crate) fn request_body(messages: &[Value], tools: &[Value]) -> Result<Value> {
+    let max_tokens = if tools.iter().any(|tool| {
+        matches!(
+            tool["function"]["name"].as_str(),
+            Some("update_code" | "submit_repair")
+        )
+    }) {
+        49152
+    } else {
+        32768
+    };
+    let (mut system, mut messages) = request_messages(messages)?;
+    if let Some(first) = system.first_mut() {
+        // Every caller's first system message is its fixed prompt: cache it with the tools.
+        first["cache_control"] = json!({"type":"ephemeral"});
+    }
+    // Per-turn context follows the newest user turn as a system message. Caching
+    // up to that turn lets the next request reread the whole conversation: a
+    // cache read only finds an entry written at an earlier breakpoint.
+    if let Some(notice) = messages.iter().rposition(|m| m["role"] == "system")
+        && let Some(turn) = notice.checked_sub(1).map(|i| &mut messages[i])
+        && turn["role"] == "user"
+        && let Some(block) = turn["content"]
+            .as_array_mut()
+            .and_then(|blocks| blocks.last_mut())
+            // Empty text cannot carry a breakpoint.
+            .filter(|block| block["text"].as_str().is_none_or(|t| !t.trim().is_empty()))
+    {
+        block["cache_control"] = json!({"type":"ephemeral"});
+    }
+    // Adaptive thinking is this model's only thinking mode; effort sets its depth.
+    let mut body = json!({"model":MODEL,"max_tokens":max_tokens,"messages":messages,"thinking":{"type":"adaptive"},"output_config":{"effort":EFFORT}});
+    if !system.is_empty() {
+        body["system"] = json!(system);
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!(request_tools(tools)?);
+        body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
+        // Later rounds of a tool loop reread the growing conversation from the cache.
+        body["cache_control"] = json!({"type":"ephemeral"});
+    }
+    Ok(body)
 }
 
 // Adapt the format shared by chat, capability building and automatic repairs.
@@ -549,6 +571,38 @@ pub(crate) mod tests {
             json!([{"role":"user","content":[{"type":"text","text":"Hi"},{"type":"text","text":"First\n\nSecond"},{"type":"text","text":"More"}]}])
         );
         assert!(request_messages(&[json!({"role":"other","content":"x"})]).is_err());
+    }
+
+    #[test]
+    fn per_turn_context_after_the_newest_turn_leaves_the_conversation_cacheable() {
+        let messages = [
+            json!({"role":"system","content":"Rules"}),
+            json!({"role":"user","content":"Hi"}),
+            json!({"role":"assistant","content":"Hello"}),
+            json!({"role":"user","content":"Now"}),
+            json!({"role":"system","content":"Time: 12:00"}),
+            json!({"role":"system","content":"Lessons: none"}),
+        ];
+        let tools = [
+            json!({"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}}),
+        ];
+        for tools in [&tools[..], &[]] {
+            let body = request_body(&messages, tools).unwrap();
+            assert_eq!(
+                body["system"],
+                json!([{"type":"text","text":"Rules","cache_control":{"type":"ephemeral"}}])
+            );
+            // The breakpoint ends at the newest user turn, before the context that changes.
+            assert_eq!(
+                body["messages"],
+                json!([
+                    {"role":"user","content":[{"type":"text","text":"Hi"}]},
+                    {"role":"assistant","content":[{"type":"text","text":"Hello"}]},
+                    {"role":"user","content":[{"type":"text","text":"Now","cache_control":{"type":"ephemeral"}}]},
+                    {"role":"system","content":"Time: 12:00\n\nLessons: none"}
+                ])
+            );
+        }
     }
 
     #[tokio::test]
