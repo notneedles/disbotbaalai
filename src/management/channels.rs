@@ -137,15 +137,30 @@ pub(super) async fn prepare(
             };
             guard(p, ExtendedGuard::Overwrite { channel, role, old });
             p.guards.push(Guard::Grant(mask));
-            write(
-                p,
-                Method::PUT,
-                format!("/channels/{channel}/permissions/{role}"),
-                Some(json!({"type":0,"allow":allow.to_string(),"deny":deny.to_string()})),
-                format!(
-                    "{mode:?} access for role {role} in channel {channel}; preserve unrelated permission bits"
-                ),
+            let summary = format!(
+                "{mode:?} access for role {role} in channel {channel}; preserve unrelated permission bits"
             );
+            if (allow, deny) != (0, 0) {
+                write(
+                    p,
+                    Method::PUT,
+                    format!("/channels/{channel}/permissions/{role}"),
+                    Some(json!({"type":0,"allow":allow.to_string(),"deny":deny.to_string()})),
+                    summary,
+                );
+            } else if old.is_some() {
+                // An overwrite with nothing allowed or denied is an empty entry
+                // that Discord still lists, so remove it instead.
+                write(
+                    p,
+                    Method::DELETE,
+                    format!("/channels/{channel}/permissions/{role}"),
+                    None,
+                    summary,
+                );
+            } else {
+                p.summary = format!("Role {role} already inherits access in channel {channel}");
+            }
         }
         Action::SyncPermissions { channel } => {
             let channel = w.channel_id(&channel)?;
