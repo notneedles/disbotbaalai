@@ -359,3 +359,21 @@ async fn durable_jobs_can_send_modern_panels_using_returned_channel_ids() {
     assert_eq!(writes[1].1, "/channels/88/messages");
     assert_eq!(writes[1].2.as_ref().unwrap()["flags"], 32768);
 }
+
+#[test]
+fn modern_layout_converts_a_valid_embed_with_every_field_author_and_url() {
+    let fields: Vec<Value> = (1..=25)
+        .map(|i| json!({"name":format!("Règle {i}"),"value":format!("Détail {i}")}))
+        .collect();
+    let embed: crate::embeds::Embed = serde_json::from_value(json!({"title":"Bienvenue","author":{"name":"Support"},"url":"https://example.com/regles","fields":fields})).unwrap();
+    crate::embeds::validate(std::slice::from_ref(&embed)).unwrap();
+    let body = panels::from_embed(&embed, vec![], false).unwrap();
+    let text = body.to_string();
+    for i in 1..=25 {
+        assert!(
+            text.contains(&format!("### Règle {i}\\nDétail {i}")),
+            "{text}"
+        );
+    }
+    assert!(text.contains("**Support**") && text.contains("https://example.com/regles"));
+}

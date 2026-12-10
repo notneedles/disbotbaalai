@@ -180,10 +180,14 @@ pub(crate) fn from_embed(embed: &Embed, controls: Vec<Value>, editing: bool) -> 
     if let Some(author) = &embed.author {
         panel.paragraphs.push(format!("**{}**", author.name));
     }
-    for field in &embed.fields {
-        panel
-            .paragraphs
-            .push(format!("### {}\n{}", field.name, field.value));
+    // One text block for all fields: an embed allows 25 fields, but a panel only 12 paragraphs.
+    if !embed.fields.is_empty() {
+        let fields: Vec<String> = embed
+            .fields
+            .iter()
+            .map(|field| format!("### {}\n{}", field.name, field.value))
+            .collect();
+        panel.paragraphs.push(fields.join("\n"));
     }
     if let Some(url) = &embed.url {
         panel.paragraphs.push(format!("[Ouvrir le lien]({url})"));
