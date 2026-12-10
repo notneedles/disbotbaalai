@@ -1448,6 +1448,38 @@ async fn a_report_discord_rejects_is_failed_not_unknown() {
 }
 
 #[tokio::test]
+async fn finished_reports_are_pruned_after_thirty_days() {
+    let (store, _, _) = fixture().await;
+    let month = 31 * 86400;
+    for (id, status, age) in [
+        ("old_sent", "sent", month),
+        ("old_failed", "failed", month),
+        ("old_unknown", "unknown", month),
+        ("new_sent", "sent", 3600),
+        ("new_failed", "failed", 3600),
+        ("old_queued", "queued", month),
+        ("old_attempting", "attempting", month),
+    ] {
+        sqlx::query("INSERT INTO notification_outbox(id,actor,content,status,created_at) VALUES(?,'{}','report',?,unixepoch()-?)")
+            .bind(id)
+            .bind(status)
+            .bind(age)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+    crate::outbox::prune(&store).await.unwrap();
+    let kept: Vec<String> = sqlx::query_scalar("SELECT id FROM notification_outbox ORDER BY id")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept,
+        ["new_failed", "new_sent", "old_attempting", "old_queued"]
+    );
+}
+
+#[tokio::test]
 async fn a_former_owners_finished_job_does_not_block_other_job_reports() {
     let (store, _, jobs) = fixture().await;
     let former = Actor { user: 2, ..actor() };
