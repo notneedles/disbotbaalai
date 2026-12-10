@@ -160,13 +160,15 @@ async fn incomplete_model_responses_are_metered_and_transport_outcomes_are_unkno
         1990
     );
     assert_eq!(server.await.unwrap()[0].body["model"], crate::config::MODEL);
-    let client = Anthropic::with_endpoint(
-        "mock-key".into(),
-        "http://127.0.0.1:1",
-        Duration::from_millis(100),
-    )
-    .unwrap()
-    .with_budget(budget);
+    // The request reached the server, so the provider may have billed it.
+    let (endpoint, server) = crate::test_http::server(vec![crate::test_http::Response {
+        delay: Duration::from_millis(400),
+        ..crate::test_http::Response::json(200, json!({}))
+    }])
+    .await;
+    let client = Anthropic::with_endpoint("mock-key".into(), &endpoint, Duration::from_millis(100))
+        .unwrap()
+        .with_budget(budget);
     assert!(
         client
             .complete(&[json!({"role":"user","content":"hi"})], &[])
@@ -177,6 +179,47 @@ async fn incomplete_model_responses_are_metered_and_transport_outcomes_are_unkno
         count(
             &store,
             "SELECT COUNT(*) FROM ai_usage WHERE status='unknown'"
+        )
+        .await,
+        1
+    );
+    server.await.unwrap();
+}
+#[tokio::test]
+async fn refused_connections_release_their_budget_reservation() {
+    let (store, _, _) = fixture().await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let client = Anthropic::with_endpoint(
+        "mock-key".into(),
+        &format!("http://127.0.0.1:{port}"),
+        Duration::from_secs(2),
+    )
+    .unwrap()
+    .with_budget(Budget::new(store.clone()));
+    assert!(
+        client
+            .complete(&[json!({"role":"user","content":"hi"})], &[])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("No model fallback")
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM ai_usage WHERE status IN ('reserved','unknown')"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM ai_usage WHERE status='rejected'"
         )
         .await,
         1
