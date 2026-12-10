@@ -1,5 +1,12 @@
 use super::*;
 
+/// https://discord.com/developers/docs/reference#locales
+const DISCORD_LOCALES: [&str; 32] = [
+    "id", "da", "de", "en-GB", "en-US", "es-ES", "es-419", "fr", "hr", "it", "lt", "hu", "nl",
+    "no", "pl", "pt-BR", "ro", "fi", "sv-SE", "vi", "tr", "cs", "el", "bg", "ru", "uk", "hi", "th",
+    "zh-CN", "ja", "zh-TW", "ko",
+];
+
 pub(super) async fn prepare(
     p: &mut Prepared,
     w: &World,
@@ -852,9 +859,9 @@ pub(super) async fn prepare(
             }
             if let Some(locale) = preferred_locale {
                 ensure!(
-                    (2..=16).contains(&locale.len())
-                        && locale.chars().all(|c| c.is_ascii_alphabetic() || c == '-'),
-                    "Specify a valid Discord locale code."
+                    DISCORD_LOCALES.contains(&locale.as_str()),
+                    "Specify a valid Discord locale code: {}.",
+                    DISCORD_LOCALES.join(", ")
                 );
                 body["preferred_locale"] = json!(locale);
             }
