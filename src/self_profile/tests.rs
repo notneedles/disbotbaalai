@@ -80,6 +80,80 @@ async fn empty_values_remove_and_several_fields_go_together() {
     assert_eq!(api.writes.lock().await[0].2, Some(json!({"bio":null})));
 }
 
+/// Answers a download only once both downloads have started.
+struct Together(tokio::sync::Barrier);
+#[async_trait::async_trait]
+impl DiscordApi for Together {
+    fn bot_id(&self) -> u64 {
+        99
+    }
+    async fn call(&self, _: Method, _: &str, _: Option<Value>) -> Result<Value> {
+        anyhow::bail!("no REST call is expected")
+    }
+    async fn cdn_file(&self, _: &str, _: usize) -> Result<Vec<u8>> {
+        self.0.wait().await;
+        Ok(PNG.to_vec())
+    }
+}
+
+#[tokio::test]
+async fn both_images_download_together_and_the_avatar_error_still_comes_first() {
+    let gif = "https://cdn.discordapp.com/attachments/50/8/banner.gif";
+    let gone = "https://cdn.discordapp.com/gone.png";
+    let huge = "https://cdn.discordapp.com/huge.png";
+    let api = api().await;
+    {
+        let mut cdn = api.cdn.lock().await;
+        cdn.insert(gif.into(), b"GIF89a".to_vec());
+        cdn.insert(huge.into(), vec![0; MAX_IMAGE_BYTES + 1]);
+    }
+    let both = |avatar: &str, banner: &str| SelfProfile {
+        avatar: Some(avatar.into()),
+        banner: Some(banner.into()),
+        bio: None,
+    };
+    let outcome = run(owner(), &api, both(PHOTO, gif)).await.unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Done(
+            "The bot set its avatar (1 KiB image), set its banner (1 KiB image) in server 10"
+                .into()
+        )
+    );
+    assert_eq!(
+        api.writes.lock().await[0].2,
+        Some(json!({"avatar":PNG_URI,"banner":"data:image/gif;base64,R0lGODlh"}))
+    );
+    for (args, expected) in [
+        (both(gone, PHOTO), "Could not download"),
+        (both(PHOTO, gone), "Could not download"),
+        (both(PHOTO, "https://example.com/b.png"), "Discord CDN"),
+        // When both fail, the avatar's error is still the one reported.
+        (both(huge, gone), "too large"),
+        (both(gone, huge), "Could not download"),
+    ] {
+        let outcome = run(owner(), &api, args).await.unwrap();
+        assert!(
+            matches!(&outcome, Outcome::Refused(text) if text.contains(expected)),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(api.writes.lock().await.len(), 1);
+
+    // Each download waits for the other, so this only finishes if they overlap.
+    let api = Together(tokio::sync::Barrier::new(2));
+    let planned = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        plan(owner(), &api, both(PHOTO, PHOTO)),
+    )
+    .await
+    .expect("the downloads ran one after the other");
+    assert_eq!(
+        planned.unwrap().1,
+        json!({"avatar":PNG_URI,"banner":PNG_URI})
+    );
+}
+
 #[tokio::test]
 async fn anything_invalid_is_refused_before_discord_is_changed() {
     let api = api().await;
