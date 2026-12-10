@@ -4,7 +4,15 @@ use reqwest::{Client, redirect::Policy};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+/// How long a downloaded document is reused. The builder usually pages through
+/// the same document several times in one session.
+const CACHE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -92,14 +100,44 @@ pub async fn read(actor: Actor, args: ReadDocumentation) -> Result<Value> {
         );
     }
     // The model chooses a topic, never a URL. No credentials or cookies are sent.
+    let source = args.topic.url();
+    let text = cached_fetch(source).await?;
+    Ok(excerpt(source, &text, start, count, args.search.as_deref()))
+}
+
+fn client() -> Result<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
     let client = Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
         .build()?;
-    let source = args.topic.url();
-    let text = fetch(&client, source).await?;
-    Ok(excerpt(source, &text, start, count, args.search.as_deref()))
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+/// Fetches a document, reusing a successful download for `CACHE_TTL`. Keys are
+/// the fixed topic URLs, so the cache stays small. Failures are never cached.
+async fn cached_fetch(source: &str) -> Result<Arc<str>> {
+    type Cache = Mutex<HashMap<String, (Instant, Arc<str>)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((fetched, text)) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(source)
+        && fetched.elapsed() < CACHE_TTL
+    {
+        return Ok(text.clone());
+    }
+    let text: Arc<str> = fetch(client()?, source).await?.into();
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(source.to_owned(), (Instant::now(), text.clone()));
+    Ok(text)
 }
 
 async fn fetch(client: &Client, source: &str) -> Result<String> {
@@ -267,5 +305,31 @@ mod tests {
             }
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn successful_downloads_are_reused_and_failures_are_retried() {
+        let response = |status, body: &str| crate::test_http::Response {
+            status,
+            headers: vec![],
+            body: body.into(),
+            delay: Duration::ZERO,
+        };
+        let (endpoint, server) = crate::test_http::server(vec![
+            response(503, "unavailable"),
+            response(200, "# Embed\nTitle"),
+        ])
+        .await;
+        let url = format!("{endpoint}/doc.mdx");
+        assert!(
+            cached_fetch(&url)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("503")
+        );
+        assert_eq!(&*cached_fetch(&url).await.unwrap(), "# Embed\nTitle");
+        assert_eq!(&*cached_fetch(&url).await.unwrap(), "# Embed\nTitle");
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 }
