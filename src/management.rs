@@ -479,6 +479,7 @@ pub(crate) fn write(
         method: method.to_string(),
         path,
         body,
+        reason: None,
     });
     p.summary = summary;
 }

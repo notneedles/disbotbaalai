@@ -629,14 +629,7 @@ impl JobService {
                     .await?;
                 sqlx::query("UPDATE management_operations SET status='attempting' WHERE job_id=? AND step=? AND ordinal=?").bind(id).bind(index).bind(ordinal).execute(&self.store.pool).await?;
                 let audit_args = self.clean_json(&operation)?;
-                let result = self
-                    .api
-                    .call(
-                        reqwest::Method::from_bytes(operation.method.as_bytes())?,
-                        &operation.path,
-                        operation.body,
-                    )
-                    .await;
+                let result = operation.send(self.api.as_ref()).await;
                 match result {
                     Ok(mut data) => {
                         discord::sanitize_data(&mut data);
