@@ -195,3 +195,52 @@ async fn invisible_open_ticket_is_closed_only_after_a_direct_unknown_channel_res
     );
     assert_eq!(api.writes.lock().await.len(), 3);
 }
+
+#[tokio::test]
+async fn ticket_channel_deleted_by_hand_no_longer_blocks_a_new_ticket() {
+    let (service, api) = setup().await;
+    let created = service.panel(owner(), panel()).await.unwrap();
+    let custom = format!(
+        "botai:ticket:select:{}",
+        created["panel_id"].as_str().unwrap()
+    );
+    service
+        .interact(member(), 88, &custom, &["0".into()])
+        .await
+        .unwrap();
+    // Staff delete the channel in Discord instead of using the Close button.
+    api.channels
+        .lock()
+        .await
+        .retain(|value| value["id"] != "88");
+    sqlx::query("UPDATE tickets SET created_at=created_at-120")
+        .execute(&service.store.pool)
+        .await
+        .unwrap();
+    let statuses = || async {
+        sqlx::query_scalar::<_, String>("SELECT status FROM tickets ORDER BY created_at")
+            .fetch_all(&service.store.pool)
+            .await
+            .unwrap()
+    };
+    // Neither a permission error nor a transient failure proves the channel is gone.
+    for (status, code) in [(403, 50001), (500, 0)] {
+        channel_error(&api, 88, status, code).await;
+        let refused = service
+            .interact(member(), 88, &custom, &["0".into()])
+            .await
+            .unwrap();
+        assert!(refused.contains("déjà un ticket"), "{status}: {refused}");
+        assert_eq!(statuses().await, ["open"]);
+    }
+    channel_error(&api, 88, 404, 10003).await;
+    let opened = service
+        .interact(member(), 88, &custom, &["0".into()])
+        .await
+        .unwrap();
+    assert!(opened.contains("ticket privé est prêt"), "{opened}");
+    assert_eq!(statuses().await, ["closed", "open"]);
+    let writes = api.writes.lock().await;
+    assert_eq!(writes.len(), 5);
+    assert!(!writes.iter().any(|write| write.0 == "DELETE"));
+}

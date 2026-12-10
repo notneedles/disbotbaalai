@@ -737,9 +737,31 @@ impl TicketService {
             .topics
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("Unknown ticket topic."))?;
-        if let Some(active)=sqlx::query("SELECT channel_id,status FROM tickets WHERE guild_id=? AND requester=? AND status IN ('creating','open','closing','unknown')")
+        if let Some(active)=sqlx::query("SELECT id,channel_id,status FROM tickets WHERE guild_id=? AND requester=? AND status IN ('creating','open','closing','unknown')")
             .bind(guild.to_string()).bind(actor.user.to_string()).fetch_optional(&self.store.pool).await? {
-            return Ok(if let Some(channel)=active.get::<Option<String>,_>("channel_id") {format!("Tu as déjà un ticket : <#{channel}>.")} else {"Ton ticket est en cours de création ou son état doit être vérifié par le propriétaire. Aucun doublon n'a été créé.".into()});
+            let channel = active.get::<Option<String>, _>("channel_id");
+            // A ticket channel deleted by hand leaves the record open. Only a
+            // confirmed unknown-channel response frees the requester; a
+            // permission or transient error still refuses the duplicate.
+            let deleted = match channel.as_deref().map(str::parse::<u64>) {
+                Some(Ok(channel)) if active.get::<String, _>("status") == "open" => {
+                    let world = World::fetch(self.api.as_ref(), guild).await?;
+                    matches!(
+                        self.channel_presence(&world, channel).await,
+                        Ok(ChannelPresence::Missing)
+                    )
+                }
+                _ => false,
+            };
+            if !deleted {
+                return Ok(if let Some(channel)=channel {format!("Tu as déjà un ticket : <#{channel}>.")} else {"Ton ticket est en cours de création ou son état doit être vérifié par le propriétaire. Aucun doublon n'a été créé.".into()});
+            }
+            self.ticket_state(
+                &active.get::<String, _>("id"),
+                "closed",
+                Some("Reconciled: ticket channel no longer exists; no deletion attempted"),
+            )
+            .await?;
         }
         let recent:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE guild_id=? AND requester=? AND created_at>unixepoch()-60")
             .bind(guild.to_string()).bind(actor.user.to_string()).fetch_one(&self.store.pool).await?;
