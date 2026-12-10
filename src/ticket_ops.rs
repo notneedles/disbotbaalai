@@ -287,8 +287,11 @@ pub async fn claim(
 }
 async fn staff(world: &World, api: &dyn DiscordApi, user: u64, config: &Value) -> Result<()> {
     let member = world.member(api, &user.to_string()).await?;
-    let privileged =
-        is_owner_id(user) || world.guild["owner_id"].as_str() == Some(user.to_string().as_str());
+    // Includes the server owner and roles such as @everyone that every member
+    // holds without listing them.
+    let privileged = is_owner_id(user)
+        || world.is_owner(user)
+        || world.member_permissions(&member)? & ADMIN != 0;
     let allowed = world.roles.iter().any(|role| {
         let Some(id) = role["id"].as_str() else {
             return false;
@@ -296,19 +299,15 @@ async fn staff(world: &World, api: &dyn DiscordApi, user: u64, config: &Value) -
         member["roles"]
             .as_array()
             .is_some_and(|roles| roles.iter().any(|r| r.as_str() == Some(id)))
-            && (role["permissions"]
-                .as_str()
-                .and_then(|p| p.parse::<u64>().ok())
-                .is_some_and(|bits| bits & ADMIN != 0)
-                || config["roles"].as_array().is_some_and(|roles| {
-                    roles.iter().any(|r| {
-                        r.as_u64()
-                            .map(|v| v.to_string())
-                            .or_else(|| r.as_str().map(str::to_owned))
-                            .as_deref()
-                            == Some(id)
-                    })
-                }))
+            && config["roles"].as_array().is_some_and(|roles| {
+                roles.iter().any(|r| {
+                    r.as_u64()
+                        .map(|v| v.to_string())
+                        .or_else(|| r.as_str().map(str::to_owned))
+                        .as_deref()
+                        == Some(id)
+                })
+            })
     });
     ensure!(
         privileged || allowed,
