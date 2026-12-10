@@ -1111,7 +1111,7 @@ async fn feature_state_and_queued_work_survive_reopening_the_database() {
     );
     assert_eq!(api.writes.lock().await.len(), 1);
     store.pool.close().await;
-    std::fs::remove_file(path).unwrap();
+    crate::store::remove_test_db(&path);
 }
 
 #[tokio::test]

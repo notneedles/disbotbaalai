@@ -221,7 +221,7 @@ async fn buttons_survive_service_restart_and_secrets_never_become_button_respons
         "never share [REDACTED]"
     );
     store.pool.close().await;
-    std::fs::remove_file(path).unwrap();
+    crate::store::remove_test_db(&path);
 }
 #[tokio::test]
 async fn native_ticket_panels_and_opening_messages_default_to_v2_with_working_controls() {
