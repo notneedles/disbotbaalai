@@ -115,7 +115,10 @@ impl Budget {
         )
         .fetch_one(&mut *tx)
         .await?;
-        let used:i64=sqlx::query_scalar("SELECT COALESCE(SUM(CASE WHEN status IN ('reserved','unknown') THEN reserved_microusd ELSE charged_microusd END),0) FROM ai_usage WHERE month=?").bind(&month).fetch_one(&mut *tx).await?;
+        // Alerts fire once per month, so in-flight reservations must not count:
+        // they are worst-case bounds, not spend. Unknown requests may have cost
+        // their full reservation, so they still do.
+        let used:i64=sqlx::query_scalar("SELECT COALESCE(SUM(CASE WHEN status='unknown' THEN reserved_microusd ELSE charged_microusd END),0) FROM ai_usage WHERE month=? AND status<>'reserved'").bind(&month).fetch_one(&mut *tx).await?;
         for threshold in [80, 90, 100] {
             if used.saturating_mul(100) >= limit.saturating_mul(threshold) {
                 let row = sqlx::query(

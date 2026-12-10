@@ -307,6 +307,52 @@ async fn budget_alerts_are_once_per_threshold_and_limit_blocks_before_http() {
     );
 }
 #[tokio::test]
+async fn budget_alerts_ignore_in_flight_reservations_until_spend_is_real() {
+    let (store, _, _) = fixture().await;
+    let budget = Budget::new(store.clone());
+    budget
+        .configure(
+            actor(),
+            args(json!({"monthly_limit_usd":3,"alerts_here":true})),
+        )
+        .await
+        .unwrap();
+    let tiny = json!({"input_tokens":10,"output_tokens":10});
+    // Four concurrent requests reserve about $2.83 of the $3 limit.
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(budget.reserve(32768).await.unwrap());
+    }
+    // The owner inspects the budget while they are in flight.
+    budget.configure(actor(), args(json!({}))).await.unwrap();
+    for id in ids {
+        budget.finish(&id, Some(&tiny), false).await.unwrap();
+    }
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        0,
+        "reservations are not spend"
+    );
+    // Real spend of $2.40 crosses 80% but not 90%.
+    for usage in [
+        json!({"input_tokens":900000,"output_tokens":100000}),
+        json!({"input_tokens":900000,"output_tokens":100000}),
+        json!({"input_tokens":900000,"output_tokens":100000}),
+        json!({"input_tokens":600000,"output_tokens":0}),
+    ] {
+        let id = budget.reserve(32768).await.unwrap();
+        budget.finish(&id, Some(&usage), false).await.unwrap();
+    }
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM notification_outbox").await,
+        1
+    );
+    assert_eq!(
+        count(&store, "SELECT SUM(threshold) FROM ai_budget_alerts").await,
+        80
+    );
+}
+#[tokio::test]
 async fn durable_jobs_use_returned_ids_and_survive_a_service_restart() {
     let (store, api, jobs) = fixture().await;
     let receipt=jobs.submit(actor(),"Create support",vec![step("channel",json!({"action":"create_channel","kind":"text","name":"support"})),step("message",json!({"action":"send_message","channel":"{{steps.channel.id}}","embeds":[{"title":"Support","description":"Hello"}]}))],Default::default()).await.unwrap();
