@@ -227,6 +227,17 @@ async fn existing_typed_tools_are_used_instead_of_rebuilding_or_inventing_them()
 }
 
 #[test]
+fn oversized_multibyte_builder_tool_results_are_truncated_within_the_byte_limit() {
+    let text = "é".repeat(15500);
+    let content = bounded_tool_content(text.clone());
+    assert!(content.len() <= 18000 + 200, "{} bytes", content.len());
+    let parsed: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(parsed["truncated"], true);
+    let data = parsed["data"].as_str().unwrap();
+    assert!(!data.is_empty() && data.len() < text.len() && text.starts_with(data));
+}
+
+#[test]
 fn english_and_french_tool_learning_requests_are_detected_without_quoting_old_requests() {
     for text in [
         "ajoute le a tes outils",
