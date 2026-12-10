@@ -226,6 +226,63 @@ class UpdaterTests(unittest.TestCase):
         self.assertFalse((self.worker.updates/"active.json").exists())
         self.assertEqual((self.worker.current/"README.md").read_text(),"Original\n")
 
+    def release(self, job_id):
+        release=self.worker.updates/'releases'/job_id
+        release.mkdir(parents=True,exist_ok=True)
+        (release/'botai').write_bytes(b'binary')
+        return release
+
+    def releases(self):
+        return sorted(p.name for p in (self.worker.updates/'releases').iterdir())
+
+    def test_new_image_deletes_unreachable_releases(self):
+        for job_id in ['a'*32,'b'*32]:
+            self.release(job_id)
+        (self.worker.updates/'releases'/'not-a-job').mkdir()
+        atomic_json(self.worker.updates/'active.json',{'job_id':'b'*32,'seed':self.worker.seed_hash,'binary':'releases/'+'b'*32+'/botai'})
+        (self.seed/'README.md').write_text('New image\n')
+        Worker(self.worker.state,self.worker.updates,self.seed,self.policy,'x'*64)
+        self.assertFalse((self.worker.updates/'active.json').exists())
+        self.assertEqual(self.releases(),['not-a-job'])
+
+    def test_successful_activation_keeps_active_release_and_rollback_chain(self):
+        chain=['1'*32,'2'*32,'3'*32,'4'*32]
+        previous=None
+        for job_id in chain:
+            self.release(job_id)
+            self.worker.save({'id':job_id,'status':'succeeded','created':0,'channel_id':'0','seed':self.worker.seed_hash,'previous':previous})
+            previous={'job_id':job_id,'seed':self.worker.seed_hash,'binary':'releases/'+job_id+'/botai'}
+        self.release('e'*32)
+        (self.worker.updates/'releases'/'not-a-job').mkdir()
+        job_id,_=self.transition_fixture()
+        self.release(job_id)
+        job=self.worker.job(job_id);job['previous']=previous;self.worker.save(job)
+        atomic_json(self.worker.updates/'active.json',{'job_id':job_id,'seed':self.worker.seed_hash,'binary':'releases/'+job_id+'/botai'})
+        self.worker.outcome(job_id,True)
+        self.assertEqual(self.releases(),sorted([job_id,'4'*32,'3'*32,'not-a-job']))
+
+    def test_active_release_is_never_deleted(self):
+        for job_id in ['a'*32,'b'*32]:
+            self.release(job_id)
+        atomic_json(self.worker.updates/'active.json',{'job_id':'a'*32,'seed':self.worker.seed_hash,'binary':'releases/'+'a'*32+'/botai'})
+        self.worker.prune_releases(keep=0)
+        self.worker.delete_releases(['a'*32])
+        self.assertEqual(self.releases(),['a'*32])
+
+    def test_build_failure_after_copy_deletes_its_release(self):
+        self.release('a'*32)
+        target=self.root/'target'/'release';target.mkdir(parents=True)
+        (target/'botai').write_bytes(b'binary')
+        live=self.worker.current/'README.md'
+        class ChangesLiveSource(Success):
+            def __init__(inner,command,**_):
+                if '--release' in command:
+                    live.write_text('Newer live version\n')
+        with patch('updater.threading.Thread',ImmediateThread),patch('updater.subprocess.Popen',ChangesLiveSource),patch.dict(os.environ,{'CARGO_TARGET_DIR':str(target.parent)}):
+            job=self.worker.submit(self.request())
+        self.assertIn('Live source changed',self.worker.job(job['id'])['error'])
+        self.assertEqual(self.releases(),['a'*32])
+
     def rejected_candidate(self):
         with patch('updater.threading.Thread', ImmediateThread), patch('updater.subprocess.Popen', CompilerFailure):
             job = self.worker.submit(self.request())
