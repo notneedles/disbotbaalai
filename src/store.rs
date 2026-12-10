@@ -55,22 +55,18 @@ impl Store {
             !instruction.trim().is_empty() && instruction.len() <= 4000,
             "Lessons must contain 1–4000 bytes."
         );
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lessons")
-            .fetch_one(&self.pool)
+        // One statement, so concurrent calls cannot both pass the cap check.
+        let result = sqlx::query("INSERT INTO lessons (guild_id, public, instruction) SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM lessons) < 200")
+            .bind(actor.guild.map(|g| g.to_string()))
+            .bind(public)
+            .bind(instruction)
+            .execute(&self.pool)
             .await?;
         ensure!(
-            count < 200,
+            result.rows_affected() == 1,
             "Memory is full (200 lessons). Forget a lesson first."
         );
-        Ok(
-            sqlx::query("INSERT INTO lessons (guild_id, public, instruction) VALUES (?, ?, ?)")
-                .bind(actor.guild.map(|g| g.to_string()))
-                .bind(public)
-                .bind(instruction)
-                .execute(&self.pool)
-                .await?
-                .last_insert_rowid(),
-        )
+        Ok(result.last_insert_rowid())
     }
     pub async fn lessons(&self, actor: Actor) -> Result<Vec<Lesson>> {
         let rows = sqlx::query("SELECT id, guild_id, public, instruction FROM lessons WHERE (guild_id IS NULL OR guild_id = ?) AND (? OR public = 1) ORDER BY id")
@@ -220,6 +216,62 @@ mod tests {
             .unwrap();
         previous.pool.close().await;
         assert!(Store::open(&url).await.is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+    async fn store_with_lessons(count: i64) -> (Store, std::path::PathBuf, Actor) {
+        let path = std::env::temp_dir().join(format!("botai-cap-{}.db", uuid::Uuid::new_v4()));
+        let store = Store::open(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) INSERT INTO lessons (instruction) SELECT 'seed ' || i FROM n")
+            .bind(count).execute(&store.pool).await.unwrap();
+        let owner = Actor {
+            user: OWNER_ID,
+            channel: 1,
+            guild: Some(10),
+        };
+        (store, path, owner)
+    }
+    async fn lesson_count(store: &Store) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM lessons")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_teaching_cannot_exceed_the_lesson_cap() {
+        let (store, path, owner) = store_with_lessons(199).await;
+        let (first, second) = tokio::join!(
+            store.teach(owner, "first", false),
+            store.teach(owner, "second", false)
+        );
+        let errors: Vec<_> = [first, second]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].to_string(),
+            "Memory is full (200 lessons). Forget a lesson first."
+        );
+        assert_eq!(lesson_count(&store).await, 200);
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+    #[tokio::test]
+    async fn the_201st_lesson_is_refused() {
+        let (store, path, owner) = store_with_lessons(199).await;
+        store.teach(owner, "fills memory", false).await.unwrap();
+        assert_eq!(
+            store
+                .teach(owner, "one too many", false)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "Memory is full (200 lessons). Forget a lesson first."
+        );
+        assert_eq!(lesson_count(&store).await, 200);
+        store.pool.close().await;
         std::fs::remove_file(path).unwrap();
     }
     #[tokio::test]
