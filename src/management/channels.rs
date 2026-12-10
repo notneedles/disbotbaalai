@@ -68,11 +68,11 @@ pub(super) async fn prepare(
                         .collect::<Vec<_>>()
                 );
             }
-            let overwrites = source["permission_overwrites"]
+            let mut overwrites = source["permission_overwrites"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            validate_overwrites(p, w, api, &overwrites).await?;
+            let dropped = validate_overwrites(p, w, api, &mut overwrites).await?;
             body["permission_overwrites"] = json!(overwrites);
             let parent = if let Some(parent) = parent {
                 Some(w.channel_id(&parent)?)
@@ -96,7 +96,10 @@ pub(super) async fn prepare(
                 Method::POST,
                 format!("/guilds/{guild}/channels"),
                 Some(body),
-                format!("Clone channel {channel} as {name}; no messages or children copied"),
+                format!(
+                    "Clone channel {channel} as {name}; no messages or children copied{}",
+                    departed(dropped)
+                ),
             );
         }
         Action::ChannelAccess {
@@ -149,11 +152,11 @@ pub(super) async fn prepare(
                 Guard::Permission(Some(channel), VIEW | MANAGE_CHANNELS | MANAGE_ROLES),
                 Guard::Permission(Some(parent), VIEW | MANAGE_ROLES),
             ]);
-            let overwrites = w.channel(parent)?["permission_overwrites"]
+            let mut overwrites = w.channel(parent)?["permission_overwrites"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            validate_overwrites(p, w, api, &overwrites).await?;
+            let dropped = validate_overwrites(p, w, api, &mut overwrites).await?;
             guard(
                 p,
                 ExtendedGuard::Settings {
@@ -183,7 +186,10 @@ pub(super) async fn prepare(
                 Method::PATCH,
                 format!("/channels/{channel}"),
                 Some(json!({"permission_overwrites":overwrites})),
-                format!("Sync channel {channel} overwrites with category {parent}"),
+                format!(
+                    "Sync channel {channel} overwrites with category {parent}{}",
+                    departed(dropped)
+                ),
             );
         }
         Action::VoiceMove {
@@ -887,22 +893,44 @@ async fn validate_overwrites(
     p: &mut Prepared,
     w: &World,
     api: &dyn DiscordApi,
-    overwrites: &[Value],
-) -> Result<()> {
-    for overwrite in overwrites {
-        let id = discord::id(overwrite)?;
+    overwrites: &mut Vec<Value>,
+) -> Result<usize> {
+    let total = overwrites.len();
+    let mut kept = Vec::with_capacity(total);
+    for overwrite in overwrites.drain(..) {
+        let id = discord::id(&overwrite)?;
         if overwrite["type"] == 0 {
             w.role(id)?;
             guard(p, ExtendedGuard::Role(id));
         } else {
-            w.member(api, &id.to_string()).await?;
-            p.guards.push(Guard::MemberExists(id));
+            match w.member(api, &id.to_string()).await {
+                Ok(_) => p.guards.push(Guard::MemberExists(id)),
+                // Discord keeps member overwrites after the member leaves the server.
+                Err(error)
+                    if error
+                        .downcast_ref::<discord::DiscordHttpError>()
+                        .is_some_and(|error| error.missing_target()) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         }
         p.guards.push(Guard::Grant(
             bits(&overwrite["allow"])? | bits(&overwrite["deny"])?,
         ));
+        kept.push(overwrite);
     }
-    Ok(())
+    let dropped = total - kept.len();
+    *overwrites = kept;
+    Ok(dropped)
+}
+fn departed(dropped: usize) -> String {
+    match dropped {
+        0 => String::new(),
+        1 => "; dropped 1 overwrite for a member who left the server".into(),
+        n => format!("; dropped {n} overwrites for members who left the server"),
+    }
 }
 fn archive(body: &mut Value, minutes: Option<u16>) -> Result<()> {
     if let Some(minutes) = minutes {
