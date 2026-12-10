@@ -52,6 +52,17 @@ pub async fn seed(store: &Store) -> Result<()> {
     sqlx::query("INSERT OR IGNORE INTO ticket_details(ticket_id,last_activity) SELECT id,unixepoch() FROM tickets WHERE status='open'").execute(&store.pool).await?;
     prune_exports(store).await
 }
+/// Starts the inactivity clock for a ticket that has just become open, so the
+/// ticket alert sees it even if nobody ever posts in its channel.
+pub async fn start_activity<'e>(executor: impl sqlx::SqliteExecutor<'e>, id: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO ticket_details(ticket_id,last_activity) VALUES(?,unixepoch())",
+    )
+    .bind(id)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
 pub async fn prune_exports(store: &Store) -> Result<()> {
     sqlx::query("DELETE FROM ticket_exports WHERE created_at<unixepoch()-604800")
         .execute(&store.pool)
