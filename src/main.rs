@@ -10,7 +10,7 @@ use botai::{
     updater::UpdaterClient,
 };
 use poise::serenity_prelude as serenity;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -62,8 +62,19 @@ async fn main() -> anyhow::Result<()> {
                         .await?;
                 } else {
                     poise::builtins::register_globally(ctx, &framework.options().commands).await?;
-                    for guild in &ready.guilds {
-                        guild.id.set_commands(&ctx.http, Vec::new()).await?;
+                    let guilds: Vec<_> = ready.guilds.iter().map(|guild| guild.id).collect();
+                    let http = ctx.http.clone();
+                    let failures = clear_guild_commands(guilds, move |id| {
+                        let http = http.clone();
+                        async move { id.set_commands(&http, Vec::new()).await.map(|_| ()) }
+                    })
+                    .await;
+                    for (guild, error) in failures {
+                        tracing::warn!(
+                            guild = guild.get(),
+                            error = %engine.clean(&error.to_string()),
+                            "Could not clear stale guild commands; continuing"
+                        );
                     }
                 }
                 if let Err(error)=botai::welcome::write_count_snapshot(&ctx.cache) {
@@ -111,14 +122,52 @@ fn exit_status(stopped: Option<Result<(), serenity::Error>>) -> anyhow::Result<(
     }
 }
 
+/// Runs `clear` for every guild, even when some fail, and returns the failures.
+async fn clear_guild_commands<G, E, F, Fut>(
+    guilds: impl IntoIterator<Item = G>,
+    mut clear: F,
+) -> Vec<(G, E)>
+where
+    G: Copy,
+    F: FnMut(G) -> Fut,
+    Fut: Future<Output = Result<(), E>>,
+{
+    let mut failures = Vec::new();
+    for guild in guilds {
+        if let Err(error) = clear(guild).await {
+            failures.push((guild, error));
+        }
+    }
+    failures
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     #[test]
     fn only_a_requested_shutdown_exits_successfully() {
         assert!(exit_status(None).is_ok());
         assert!(exit_status(Some(Ok(()))).is_err());
         assert!(exit_status(Some(Err(serenity::Error::Other("gateway closed")))).is_err());
+    }
+
+    #[tokio::test]
+    async fn one_failing_guild_does_not_stop_the_others() {
+        let attempted = RefCell::new(Vec::new());
+        let failures = clear_guild_commands([1_u64, 2, 3], |guild| {
+            attempted.borrow_mut().push(guild);
+            async move {
+                if guild == 2 {
+                    Err("403 Missing Access")
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert_eq!(attempted.into_inner(), vec![1, 2, 3]);
+        assert_eq!(failures, vec![(2, "403 Missing Access")]);
     }
 }
