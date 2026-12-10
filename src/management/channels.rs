@@ -650,7 +650,12 @@ pub(super) async fn prepare(
                     value["id"] = json!(id.to_string());
                 }
                 if let Some(emoji) = tag.emoji {
-                    text(&emoji, 32, "Tag emoji")?;
+                    let emoji = emoji.trim();
+                    text(emoji, 32, "Tag emoji")?;
+                    ensure!(
+                        !emoji.is_ascii() && !emoji.chars().any(char::is_control),
+                        "Tag emoji must be a Unicode emoji; use emoji_id for a custom emoji."
+                    );
                     value["emoji_name"] = json!(emoji);
                 }
                 if let Some(id) = tag.emoji_id {
@@ -941,6 +946,7 @@ async fn reaction(
     emoji: &str,
 ) -> Result<String> {
     text(emoji, 100, "Reaction emoji")?;
+    let emoji = emoji.trim();
     ensure!(
         !emoji.chars().any(char::is_control),
         "Invalid reaction emoji."
