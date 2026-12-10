@@ -525,6 +525,58 @@ async fn history_is_bounded_and_requests_stop_after_eight_rounds() {
     );
 }
 #[tokio::test]
+async fn history_is_bounded_by_total_size() {
+    let (engine, _, _) = setup(vec![]).await;
+    engine.chat(owner(), "hello").await.unwrap();
+    for n in 0..6 {
+        let question = format!("question {n} {}", "q".repeat(8000));
+        let answer = format!("answer {n} {}", "a".repeat(15000));
+        engine
+            .remember(
+                owner(),
+                0,
+                json!({"role":"user","content":question}),
+                &answer,
+            )
+            .await;
+    }
+    let state = engine.state.lock().await;
+    let messages = &state.histories.get(&owner()).unwrap().messages;
+    let size: usize = messages
+        .iter()
+        .map(|m| serde_json::to_string(m).unwrap().len())
+        .sum();
+    assert!(size <= HISTORY_CHAR_BUDGET, "history is {size} chars");
+    assert!(messages.len() >= 2 && messages.len() % 2 == 0);
+    for (i, message) in messages.iter().enumerate() {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        assert_eq!(message["role"], role);
+    }
+    assert!(
+        messages[messages.len() - 2]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("question 5 ")
+    );
+    assert!(
+        messages[messages.len() - 1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("answer 5 ")
+    );
+    drop(state);
+    // A single exchange larger than the budget is still kept whole.
+    let huge = "h".repeat(HISTORY_CHAR_BUDGET);
+    engine
+        .remember(owner(), 0, json!({"role":"user","content":huge}), "last")
+        .await;
+    let state = engine.state.lock().await;
+    let messages = &state.histories.get(&owner()).unwrap().messages;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["content"], "last");
+}
+#[tokio::test]
 async fn multiple_tool_calls_are_rejected_before_any_execution() {
     let mut response = actions(vec![create("one")]);
     let second = response["tool_calls"][0].clone();
