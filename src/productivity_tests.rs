@@ -929,6 +929,47 @@ async fn installed_auto_role_is_narrow_and_gateway_replays_do_not_enqueue_twice(
     );
 }
 #[tokio::test]
+async fn auto_role_save_and_member_join_fetch_the_server_once() {
+    let (store, api, jobs) = fixture().await;
+    let rules = AutomationService::new(store.clone(), jobs.clone(), api.clone(), vec![]);
+    let guild_reads = || async {
+        api.get_paths
+            .lock()
+            .await
+            .iter()
+            .filter(|path| *path == "/guilds/10")
+            .count()
+    };
+    for name in ["First", "Second"] {
+        let before = guild_reads().await;
+        rules
+            .command(
+                actor(),
+                args(json!({"operation":"save","name":name,"kind":"auto_role","role":"30"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guild_reads().await - before, 1);
+    }
+    let before = guild_reads().await;
+    rules
+        .member_join(&crate::welcome::MemberJoin {
+            guild: 10,
+            user: 2,
+            username: "new member".into(),
+            avatar: String::new(),
+            joined_at: "2026-10-30T00:00:00Z".into(),
+            cached_count: Some(20),
+        })
+        .await
+        .unwrap();
+    assert_eq!(guild_reads().await - before, 1);
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM management_jobs").await,
+        2
+    );
+}
+#[tokio::test]
 async fn unknown_report_deliveries_are_not_replayed_and_owner_dm_is_verified() {
     let (store, api, _) = fixture().await;
     api.fail_at.store(1, Ordering::Relaxed);
