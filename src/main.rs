@@ -91,9 +91,34 @@ async fn main() -> anyhow::Result<()> {
         .framework(framework)
         .await?;
     let manager = client.shard_manager.clone();
-    tokio::select! {
-        result=client.start()=>{result.map_err(|_|anyhow::anyhow!("Discord gateway stopped. Check the token, privileged intents, and network connectivity."))?;}
-        _=tokio::signal::ctrl_c()=>{tracing::info!("Shutting down");manager.shutdown_all().await;}
+    let stopped = tokio::select! {
+        result=client.start()=>Some(result),
+        _=tokio::signal::ctrl_c()=>{tracing::info!("Shutting down");manager.shutdown_all().await;None}
+    };
+    exit_status(stopped)
+}
+
+/// `None` means a shutdown signal was received; any client stop on its own is a failure.
+fn exit_status(stopped: Option<Result<(), serenity::Error>>) -> anyhow::Result<()> {
+    match stopped {
+        None => Ok(()),
+        Some(Err(_)) => Err(anyhow::anyhow!(
+            "Discord gateway stopped. Check the token, privileged intents, and network connectivity."
+        )),
+        Some(Ok(())) => Err(anyhow::anyhow!(
+            "Discord gateway stopped without a shutdown request, usually after a failed startup setup. See the logged error."
+        )),
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_requested_shutdown_exits_successfully() {
+        assert!(exit_status(None).is_ok());
+        assert!(exit_status(Some(Ok(()))).is_err());
+        assert!(exit_status(Some(Err(serenity::Error::Other("gateway closed")))).is_err());
+    }
 }
