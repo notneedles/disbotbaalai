@@ -729,6 +729,7 @@ pub(super) async fn prepare(
                 "Publishing requires an announcement channel."
             );
             let id = discord::parse_id(&message_id)?;
+            w.require(Some(channel), VIEW | SEND | HISTORY)?;
             let message = api
                 .call(
                     Method::GET,
@@ -736,6 +737,10 @@ pub(super) async fn prepare(
                     None,
                 )
                 .await?;
+            ensure!(
+                message["flags"].as_u64().unwrap_or(0) & 1 == 0,
+                "This message is already published."
+            );
             p.guards.push(Guard::Permission(
                 Some(channel),
                 VIEW | SEND
