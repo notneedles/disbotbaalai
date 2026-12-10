@@ -154,6 +154,59 @@ async fn owner_management_batch_executes_voice_controls_and_preserves_other_lock
     );
 }
 #[tokio::test]
+async fn inherit_that_clears_the_last_bits_deletes_the_overwrite_instead_of_leaving_it_empty() {
+    let api = api().await;
+    api.inner.channels.lock().await[0]["permission_overwrites"] =
+        json!([{"id":"10","type":0,"allow":SEND.to_string(),"deny":SEND_THREADS.to_string()}]);
+    let bot = engine(
+        api.clone(),
+        vec![json!({"action":"channel_access","channel":"50","mode":"inherit"})],
+    )
+    .await;
+    assert_eq!(
+        bot.chat(owner(), "Let general inherit access again")
+            .await
+            .unwrap()
+            .text,
+        "Done."
+    );
+    let writes = api.inner.writes.lock().await;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, "DELETE");
+    assert_eq!(writes[0].1, "/channels/50/permissions/10");
+    assert!(writes[0].2.is_none());
+}
+#[tokio::test]
+async fn inherit_that_keeps_unrelated_bits_still_updates_the_overwrite() {
+    let api = api().await;
+    api.inner.channels.lock().await[0]["permission_overwrites"] =
+        json!([{"id":"10","type":0,"allow":(VIEW | SEND).to_string(),"deny":"32768"}]);
+    let prepared = prepare_json(
+        &api,
+        json!({"action":"channel_access","channel":"50","mode":"inherit"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.operations.len(), 1);
+    let operation = &prepared.operations[0];
+    assert_eq!(operation.method, "PUT");
+    assert_eq!(operation.path, "/channels/50/permissions/10");
+    let body = operation.body.as_ref().unwrap();
+    assert_eq!(body["allow"], VIEW.to_string());
+    assert_eq!(body["deny"], "32768");
+}
+#[tokio::test]
+async fn inherit_without_an_existing_overwrite_changes_nothing() {
+    let api = api().await;
+    let prepared = prepare_json(
+        &api,
+        json!({"action":"channel_access","channel":"50","mode":"inherit"}),
+    )
+    .await
+    .unwrap();
+    assert!(prepared.operations.is_empty());
+}
+#[tokio::test]
 async fn public_command_and_raw_management_prepare_are_rejected_before_discord_access() {
     let api = api().await;
     let public = Actor { user: 2, ..owner() };
