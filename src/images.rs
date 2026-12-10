@@ -31,7 +31,7 @@ pub async fn download(source: &str, max_bytes: usize) -> Result<Vec<u8>> {
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()?;
-    let mut response = client
+    let response = client
         .get(url)
         .send()
         .await
@@ -40,6 +40,19 @@ pub async fn download(source: &str, max_bytes: usize) -> Result<Vec<u8>> {
         response.status().is_success(),
         "Discord image download failed with HTTP {}. An attachment link stops working after about a day; send the image again.",
         response.status().as_u16()
+    );
+    read_body(response, max_bytes).await
+}
+
+/// The response body, refused as soon as it is known to exceed `max_bytes`: an
+/// advertised length is checked before reading, the streamed bytes after.
+async fn read_body(mut response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|length| length <= max_bytes as u64),
+        "The image must be at most {} KiB.",
+        max_bytes / 1024
     );
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -121,5 +134,46 @@ mod tests {
         );
         assert!(data_uri(b"<html>").is_err());
         assert!(data_uri(b"").is_err());
+    }
+
+    /// Serves one response advertising `advertised` bytes, sends `body`, then
+    /// holds the connection open so any read past `body` waits.
+    async fn advertising(advertised: usize, body: &'static [u8]) -> reqwest::Response {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut buffer = [0; 1024];
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {advertised}\r\n\r\n");
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        reqwest::get(url).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_advertised_oversized_image_is_refused_before_its_body() {
+        let png = b"\x89PNG\r\n\x1a\nab";
+        let response = advertising(4096, png).await;
+        let error = tokio::time::timeout(Duration::from_secs(5), read_body(response, 1024))
+            .await
+            .expect("read the body instead of refusing the advertised length")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "The image must be at most 1 KiB.");
+
+        let response = advertising(png.len(), png).await;
+        let bytes = tokio::time::timeout(Duration::from_secs(5), read_body(response, 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, png);
     }
 }
