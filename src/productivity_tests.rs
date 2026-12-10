@@ -307,6 +307,41 @@ async fn budget_alerts_are_once_per_threshold_and_limit_blocks_before_http() {
     );
 }
 #[tokio::test]
+async fn a_failed_budget_alert_keeps_the_paid_response() {
+    let (store, _, _) = fixture().await;
+    let budget = Budget::new(store.clone());
+    budget
+        .configure(
+            actor(),
+            args(json!({"monthly_limit_usd":1,"alerts_here":true})),
+        )
+        .await
+        .unwrap();
+    // This response crosses the 80% alert, whose outbox write then fails.
+    sqlx::query("DROP TABLE notification_outbox")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let (endpoint,server)=crate::test_http::server(vec![crate::test_http::Response::json(200,json!({"stop_reason":"tool_use","usage":{"input_tokens":900000,"output_tokens":200000},"content":[{"type":"tool_use","id":"call-1","name":"noop","input":{}}]}))]).await;
+    let client = Anthropic::with_endpoint("mock-key".into(), &endpoint, Duration::from_secs(2))
+        .unwrap()
+        .with_budget(budget);
+    let message = client
+        .complete(&[json!({"role":"user","content":"hi"})], &[])
+        .await
+        .unwrap();
+    assert_eq!(message["tool_calls"][0]["id"], "call-1");
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM ai_usage WHERE status='settled'"
+        )
+        .await,
+        1
+    );
+    server.await.unwrap();
+}
+#[tokio::test]
 async fn budget_alerts_ignore_in_flight_reservations_until_spend_is_real() {
     let (store, _, _) = fixture().await;
     let budget = Budget::new(store.clone());
