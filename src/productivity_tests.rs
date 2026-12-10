@@ -1155,6 +1155,85 @@ async fn a_former_owners_notification_fails_without_blocking_the_queue() {
 }
 
 #[tokio::test]
+async fn a_transient_destination_check_failure_keeps_the_report_queued() {
+    let (store, api, _) = fixture().await;
+    let outage = DiscordHttpError::new(503, reqwest::Method::GET, "/guilds/10", &json!({}), &[]);
+    api.get_errors
+        .lock()
+        .await
+        .insert("/guilds/10".into(), outage.clone());
+    crate::outbox::enqueue(&store.pool, actor(), "report")
+        .await
+        .unwrap();
+    crate::outbox::tick(&store, api.as_ref()).await.unwrap();
+    assert!(api.writes.lock().await.is_empty());
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM notification_outbox WHERE status='queued'"
+        )
+        .await,
+        1
+    );
+    api.get_errors.lock().await.clear();
+    crate::outbox::tick(&store, api.as_ref()).await.unwrap();
+    assert_eq!(api.writes.lock().await.len(), 1);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM notification_outbox WHERE status='sent'"
+        )
+        .await,
+        1
+    );
+    // Retries are bounded: a report that has been failing for too long gives up.
+    api.get_errors
+        .lock()
+        .await
+        .insert("/guilds/10".into(), outage);
+    sqlx::query("INSERT INTO notification_outbox(id,actor,content,created_at) VALUES('old',?,'old',unixepoch()-3600)")
+        .bind(serde_json::to_string(&actor()).unwrap())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    crate::outbox::tick(&store, api.as_ref()).await.unwrap();
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM notification_outbox WHERE id='old'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+}
+
+#[tokio::test]
+async fn a_report_discord_rejects_is_failed_not_unknown() {
+    let (store, api, _) = fixture().await;
+    api.write_errors.lock().await.insert(
+        "/channels/50/messages".into(),
+        DiscordHttpError::new(
+            403,
+            reqwest::Method::POST,
+            "/channels/50/messages",
+            &json!({"code":50013,"message":"Missing Permissions"}),
+            &[],
+        ),
+    );
+    crate::outbox::enqueue(&store.pool, actor(), "report")
+        .await
+        .unwrap();
+    crate::outbox::tick(&store, api.as_ref()).await.unwrap();
+    assert_eq!(api.writes.lock().await.len(), 1);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM notification_outbox WHERE status='failed'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn a_former_owners_finished_job_does_not_block_other_job_reports() {
     let (store, _, jobs) = fixture().await;
     let former = Actor { user: 2, ..actor() };

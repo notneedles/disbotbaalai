@@ -1,12 +1,17 @@
 use crate::{
-    discord::{DiscordApi, SEND, VIEW, World},
+    discord::{DiscordApi, DiscordHttpError, SEND, VIEW, World},
     security::Actor,
     store::Store,
 };
 use anyhow::{Result, ensure};
+use async_trait::async_trait;
 use reqwest::Method;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::Row;
+use std::sync::atomic::{AtomicBool, Ordering};
+/// How long a report keeps being retried after a destination check fails
+/// without a definite answer from Discord.
+const RETRY_SECONDS: i64 = 600;
 pub async fn enqueue<'e>(
     executor: impl sqlx::SqliteExecutor<'e>,
     actor: Actor,
@@ -67,16 +72,48 @@ fn validate_dm(channel: &serde_json::Value, actor: Actor) -> Result<()> {
     );
     Ok(())
 }
+/// Only an explicit Discord 4xx (other than a request timeout) proves a request was refused.
+fn rejected(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DiscordHttpError>()
+        .is_some_and(|error| (400..500).contains(&error.status) && error.status != 408)
+}
+/// Remembers whether a read failed without Discord definitely rejecting it.
+struct Reads<'a> {
+    api: &'a dyn DiscordApi,
+    uncertain: AtomicBool,
+}
+#[async_trait]
+impl DiscordApi for Reads<'_> {
+    fn bot_id(&self) -> u64 {
+        self.api.bot_id()
+    }
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        let result = self.api.call(method, path, body).await;
+        if result.as_ref().is_err_and(|error| !rejected(error)) {
+            self.uncertain.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
 pub async fn tick(store: &Store, api: &dyn DiscordApi) -> Result<()> {
-    let rows=sqlx::query("SELECT id,actor,content FROM notification_outbox WHERE status='queued' ORDER BY created_at LIMIT 5").fetch_all(&store.pool).await?;
+    let rows=sqlx::query("SELECT id,actor,content,created_at<=unixepoch()-? AS expired FROM notification_outbox WHERE status='queued' ORDER BY created_at LIMIT 5").bind(RETRY_SECONDS).fetch_all(&store.pool).await?;
     for row in rows {
         let id: String = row.get("id");
+        let expired: bool = row.get("expired");
         // A row whose owner has since left OWNER_IDS is marked failed below,
         // so it can't block the notifications queued after it.
         let result=async {
             let actor: Actor = serde_json::from_str(&row.get::<String, _>("actor"))?;
             actor.require_owner()?;
-            validate_destination(api,actor).await?;
+            let reads = Reads { api, uncertain: AtomicBool::new(false) };
+            if let Err(error) = validate_destination(&reads, actor).await {
+                // Nothing was sent; a transient read failure is retried on a later tick.
+                if reads.uncertain.load(Ordering::Relaxed) && !expired {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
             let claim=sqlx::query("UPDATE notification_outbox SET status='attempting' WHERE id=? AND status='queued'").bind(&id).execute(&store.pool).await?;
             if claim.rows_affected()==0{return Ok(false)}
             api.call(Method::POST,&format!("/channels/{}/messages",actor.channel),Some(json!({"content":row.get::<String,_>("content"),"allowed_mentions":{"parse":[],"replied_user":false}}))).await?;Ok::<_,anyhow::Error>(true)
@@ -87,7 +124,13 @@ pub async fn tick(store: &Store, api: &dyn DiscordApi) -> Result<()> {
             }
             Ok(false) => {}
             Err(error) => {
-                sqlx::query("UPDATE notification_outbox SET status=CASE WHEN status='attempting' THEN 'unknown' ELSE 'failed' END,detail=? WHERE id=?").bind(error.to_string().chars().take(1000).collect::<String>()).bind(id).execute(&store.pool).await?;
+                // A send Discord explicitly refused was not delivered; anything else may have been.
+                let sent = if rejected(&error) {
+                    "failed"
+                } else {
+                    "unknown"
+                };
+                sqlx::query("UPDATE notification_outbox SET status=CASE WHEN status='attempting' THEN ? ELSE 'failed' END,detail=? WHERE id=?").bind(sent).bind(error.to_string().chars().take(1000).collect::<String>()).bind(id).execute(&store.pool).await?;
             }
         }
     }
