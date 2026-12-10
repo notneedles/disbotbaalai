@@ -89,6 +89,20 @@ impl fmt::Display for DiscordHttpError {
 }
 impl std::error::Error for DiscordHttpError {}
 
+/// The time budget ran out while waiting for the rate-limit queue or a
+/// cooldown, before any attempt was handed to the HTTP client.
+#[derive(Clone, Copy, Debug)]
+pub struct DiscordNotSent;
+impl fmt::Display for DiscordNotSent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Discord request exceeded its time budget while waiting for the rate limit. It was never sent, so nothing was applied."
+        )
+    }
+}
+impl std::error::Error for DiscordNotSent {}
+
 fn form_errors(value: &Value, prefix: &str, depth: usize, output: &mut Vec<String>) {
     if depth > 8 || output.len() >= 8 {
         return;

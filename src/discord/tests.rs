@@ -209,6 +209,40 @@ async fn timeout_after_a_write_has_uncertain_outcome_and_is_not_retried() {
     assert_eq!(task.await.unwrap().len(), 1);
 }
 #[tokio::test]
+async fn a_request_still_waiting_for_a_cooldown_when_the_budget_ends_was_never_sent() {
+    let mut exhausted = Response::empty();
+    exhausted.headers = vec![
+        ("X-RateLimit-Remaining".into(), "0".into()),
+        ("X-RateLimit-Reset-After".into(), "0.5".into()),
+    ];
+    let (endpoint, task) = server(vec![exhausted]).await;
+    let mut client = client(&endpoint);
+    client.budget = Duration::from_millis(100);
+    client.call(Method::DELETE, "/first", None).await.unwrap();
+    let error = client
+        .call(Method::DELETE, "/second", None)
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<DiscordNotSent>().is_some(), "{error}");
+    assert!(!error.to_string().contains("unknown"));
+    assert_eq!(task.await.unwrap().len(), 1);
+}
+#[tokio::test]
+async fn a_request_the_server_never_answers_within_the_budget_stays_uncertain() {
+    let mut response = Response::empty();
+    response.delay = Duration::from_millis(300);
+    let (endpoint, task) = server(vec![response]).await;
+    let mut client = client(&endpoint);
+    client.budget = Duration::from_millis(100);
+    let error = client
+        .call(Method::DELETE, "/channels/50/messages/70", None)
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<DiscordNotSent>().is_none());
+    assert!(error.to_string().contains("may be unknown"), "{error}");
+    assert_eq!(task.await.unwrap().len(), 1);
+}
+#[tokio::test]
 async fn invalid_or_excessive_retry_delays_do_not_cause_early_retry_or_long_sleep() {
     for value in [
         json!({"retry_after":-1}),
