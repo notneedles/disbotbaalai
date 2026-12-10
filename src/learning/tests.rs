@@ -242,3 +242,21 @@ fn english_and_french_tool_learning_requests_are_detected_without_quoting_old_re
     ));
     assert!(!requests_capability("remember to use blue embeds"));
 }
+
+#[test]
+fn negative_phrases_must_be_whole_words_in_tool_learning_requests() {
+    for text in [
+        "ajoute à tes outils une commande pour qu'on ajoute des rôles",
+        "ajoute à tes outils une changelog",
+    ] {
+        assert!(requests_capability(text), "{text}");
+    }
+    for text in [
+        "ajoute à tes outils une commande, mais ne change pas la config",
+        "ajoute à tes outils une commande, mais ne changez rien",
+        "add this to your tools, but don't add reactions",
+        "add a new tool, not yet.",
+    ] {
+        assert!(!requests_capability(text), "{text}");
+    }
+}
